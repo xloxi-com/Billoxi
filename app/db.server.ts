@@ -11,7 +11,7 @@ function createPrismaClient() {
     log: process.env.NODE_ENV === "production" ? ["error"] : ["error", "warn"],
     // Survive brief Supabase blips (session load must not crash the page).
     transactionOptions: {
-      maxWait: 10_000,
+      maxWait: 20_000,
       timeout: 20_000,
     },
   });
