@@ -5,8 +5,8 @@ import {
   BillingInterval,
   shopifyApp,
 } from "@shopify/shopify-app-react-router/server";
-import { PrismaSessionStorage } from "@shopify/shopify-app-session-storage-prisma";
 import prisma from "./db.server";
+import { ResilientPrismaSessionStorage } from "./session-storage.server";
 import { BILLING_PLAN } from "./billing-plans";
 import { BILLIOXI_PLANS, planYearlyTotal } from "./plan-features";
 
@@ -22,7 +22,7 @@ const shopify = shopifyApp({
   scopes: process.env.SCOPES?.split(","),
   appUrl: process.env.SHOPIFY_APP_URL || "",
   authPathPrefix: "/auth",
-  sessionStorage: new PrismaSessionStorage(prisma),
+  sessionStorage: new ResilientPrismaSessionStorage(prisma),
   distribution: AppDistribution.AppStore,
   billing: {
     [BILLING_PLAN.starterMonthly]: {
