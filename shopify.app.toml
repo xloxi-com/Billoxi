@@ -70,6 +70,13 @@ redirect_urls = [
   "https://billoxi-app.xloxi.com/api/auth"
 ]
 
+[network_access]
+# Billoxi uses Admin UI extensions only (no theme app extensions, app embeds,
+# script tags, app proxy, or open web pixels on the online store).
+allowed_sources = []
+# Customer-facing PDF download links point to Billoxi's active production host.
+allowed_navigation_hosts = ["billoxi-app.xloxi.com"]
+
 [build]
 # true = `shopify app dev` temporarily points App URL at the local tunnel
 # so Preview shows your local code (no GitHub deploy needed for UI testing).
