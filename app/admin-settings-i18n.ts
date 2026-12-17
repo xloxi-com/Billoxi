@@ -37,6 +37,8 @@ export type SettingsMessageKey =
   | "set.resetNumberAfter"
   | "set.resetEligibility"
   | "set.resetEligible"
+  | "set.resetProtected"
+  | "set.resetBlockedUnsaved"
   | "set.resetConfirmTitle"
   | "set.resetConfirmBody"
   | "set.mod.salesOrder"

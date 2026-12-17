@@ -9,11 +9,13 @@ import {
   resolveNumberSeriesNextSequence,
   widenStartingNumberPad,
   type NumberSeriesEntry,
+  type NumberSeriesMap,
   type NumberSeriesModuleId,
 } from "./number-series";
 import { highestParsedInvoiceSequence } from "./invoice-number-high-water";
 import {
   defaultNextSequence,
+  DOCUMENT_NUMBER_TYPES,
   documentNumberLockKey,
   isAdvancedSequenceFloor,
   isClaimedDocumentNumberStatus,
@@ -109,13 +111,20 @@ function mergeSeriesEntry(
   stored: NumberSeriesEntry | null,
 ): NumberSeriesEntry {
   if (!stored) return passed;
+  const seriesChanged =
+    (passed.prefix ?? "") !== (stored.prefix ?? "") ||
+    (passed.suffix ?? "") !== (stored.suffix ?? "");
   return {
     prefix: passed.prefix ?? stored.prefix,
     startingNumber: passed.startingNumber || stored.startingNumber,
     suffix: passed.suffix ?? stored.suffix ?? "",
     entryMode: passed.entryMode ?? stored.entryMode,
-    nextSequence:
-      typeof passed.nextSequence === "number"
+    // Never carry the previous prefix's nextSequence into a different series.
+    nextSequence: seriesChanged
+      ? typeof passed.nextSequence === "number"
+        ? passed.nextSequence
+        : undefined
+      : typeof passed.nextSequence === "number"
         ? passed.nextSequence
         : stored.nextSequence,
   };
@@ -470,6 +479,39 @@ export async function peekNextDocumentNumber(
     sequence,
     documentNumber: formatAllocatedNumber(resolved, sequence),
     lastAllocatedSequence: floor.lastAllocatedSequence,
+  };
+}
+
+/** Live settings peek for the submitted (possibly unsaved) series map. */
+export async function peekNumberSeriesSettingsState(
+  shop: string,
+  numberSeries: NumberSeriesMap,
+): Promise<{
+  lastAllocatedByModule: Record<NumberSeriesModuleId, number | null>;
+  nextPreviewByModule: Record<NumberSeriesModuleId, string>;
+  reclaimableInvoiceSequence: number | null;
+}> {
+  const lastAllocatedByModule = {} as Record<
+    NumberSeriesModuleId,
+    number | null
+  >;
+  const nextPreviewByModule = {} as Record<NumberSeriesModuleId, string>;
+  for (const moduleId of DOCUMENT_NUMBER_TYPES) {
+    const peeked = await peekNextDocumentNumber(
+      shop,
+      moduleId,
+      numberSeries[moduleId],
+    );
+    lastAllocatedByModule[moduleId] = peeked.lastAllocatedSequence;
+    nextPreviewByModule[moduleId] = peeked.documentNumber;
+  }
+  return {
+    lastAllocatedByModule,
+    nextPreviewByModule,
+    reclaimableInvoiceSequence: await getReclaimableInvoiceTailSequence(
+      shop,
+      numberSeries.invoice,
+    ),
   };
 }
 

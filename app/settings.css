@@ -69,6 +69,105 @@
   max-width: 640px;
 }
 
+/* Transaction Numbers: wider form so prefix/next inputs are readable */
+.settings-page--number-series > .Polaris-Layout {
+  grid-template-columns: 260px minmax(640px, 920px) 360px;
+}
+
+.settings-page--number-series .settings-form-column {
+  max-width: 920px;
+}
+
+.settings-number-series {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+  min-width: 0;
+}
+
+.settings-number-series__doc {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--p-color-border-secondary, #e3e3e3);
+  border-radius: 12px;
+  background: var(--p-color-bg-surface, #fff);
+}
+
+.settings-number-series__fields {
+  display: grid;
+  grid-template-columns: minmax(120px, 1.1fr) minmax(120px, 1fr) minmax(140px, 1.2fr) minmax(150px, 1.3fr) minmax(72px, 0.6fr) minmax(140px, 1.2fr);
+  gap: 12px 16px;
+  align-items: start;
+  width: 100%;
+  min-width: 0;
+}
+
+.settings-number-series__field {
+  min-width: 0;
+}
+
+.settings-number-series__field--prefix,
+.settings-number-series__field--starting {
+  min-width: 120px;
+}
+
+.settings-number-series__field--next {
+  min-width: 150px;
+}
+
+.settings-number-series__input-wrap {
+  min-height: 84px;
+}
+
+.settings-number-series__input-wrap--error {
+  min-height: 104px;
+}
+
+.settings-number-series .Polaris-TextField__Input:focus,
+.settings-number-series .Polaris-TextField__Input:focus-visible {
+  outline: none;
+}
+
+.settings-number-series .Polaris-TextField--focus .Polaris-TextField__Backdrop {
+  outline: 2px solid var(--p-color-border-focus, #005bd3);
+  outline-offset: 1px;
+}
+
+.settings-number-series__field--preview {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 1100px) {
+  .settings-page--number-series > .Polaris-Layout {
+    grid-template-columns: 260px minmax(0, 1fr);
+  }
+
+  .settings-number-series__fields {
+    grid-template-columns: minmax(120px, 1fr) minmax(120px, 1fr) minmax(150px, 1fr);
+  }
+
+  .settings-number-series__field--preview {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 720px) {
+  .settings-number-series__fields {
+    grid-template-columns: 1fr;
+  }
+
+  .settings-number-series__field--prefix,
+  .settings-number-series__field--starting,
+  .settings-number-series__field--next {
+    min-width: 0;
+    width: 100%;
+  }
+}
+
 @media (max-width: 1300px) {
   .settings-page--multi-currency > .Polaris-Layout {
     grid-template-columns: 260px minmax(0, 1fr) 320px;

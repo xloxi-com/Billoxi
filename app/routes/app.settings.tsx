@@ -26,7 +26,6 @@ import {
   Modal,
   Box,
   Collapsible,
-  DataTable,
   DropZone,
   Icon,
   Link,
@@ -97,6 +96,7 @@ import { getLastPackingSlipAllocatedSequence } from "../order-packing-slip-statu
 import {
   getReclaimableInvoiceTailSequence,
   peekNextDocumentNumber,
+  peekNumberSeriesSettingsState,
   validateSeriesSettingsAgainstFloor,
 } from "../transaction-number.server";
 import {
@@ -104,7 +104,7 @@ import {
   invoiceResetFailedClosed,
   resetVerifiedTestInvoiceNumbering,
 } from "../invoice-test-number-reset.server";
-import { DOCUMENT_NUMBER_TYPES } from "../transaction-number";
+import { DOCUMENT_NUMBER_TYPES, seriesKeyFromEntry } from "../transaction-number";
 import {
   GMAIL_SMTP_PRESET,
   WEBMAIL_SMTP_PRESET,
@@ -217,11 +217,11 @@ function getNumberSeriesAlreadyUsedError(
       Number.isFinite(prevStart) && prevStart >= 0 ? prevStart : null;
 
     const seriesChanged =
-      entry.prefix !== saved[moduleId].prefix ||
-      (entry.suffix ?? "") !== (saved[moduleId].suffix ?? "");
-    if (seriesChanged) continue;
+      seriesKeyFromEntry(entry) !== seriesKeyFromEntry(saved[moduleId]);
 
+    // Starting-number reuse only applies within the same series key.
     if (
+      !seriesChanged &&
       (previousStart == null || previousStart !== start) &&
       start <= last
     ) {
@@ -256,6 +256,45 @@ function getNumberSeriesAlreadyUsedError(
     }
   }
   return null;
+}
+
+function nextNumberFieldError(
+  moduleId: NumberSeriesModuleId,
+  entry: NumberSeriesEntry,
+  rawValue: string,
+  last: number | null,
+  reclaimableInvoiceSequence: number | null,
+): string | undefined {
+  const parsed =
+    parseNumberSeriesDigits(rawValue.trim(), entry) ||
+    parseNumberSeriesDigits(
+      `${entry.prefix}${rawValue.trim()}${entry.suffix ?? ""}`,
+      entry,
+    );
+  const sequence =
+    parsed?.sequence ??
+    Number.parseInt(rawValue.replace(/\D/g, ""), 10);
+  if (!Number.isFinite(sequence)) {
+    return "Invalid number";
+  }
+  if (
+    last != null &&
+    sequence <= last &&
+    !(
+      moduleId === "invoice" &&
+      reclaimableInvoiceSequence === sequence
+    )
+  ) {
+    const used = formatNumberSeriesValue(entry, sequence);
+    const min = formatNumberSeriesValue(
+      entry,
+      reclaimableInvoiceSequence != null && moduleId === "invoice"
+        ? reclaimableInvoiceSequence
+        : last + 1,
+    );
+    return `${used} is a protected historical number. Enter ${min} or higher.`;
+  }
+  return undefined;
 }
 
 type SettingsSection =
@@ -917,6 +956,37 @@ export async function action({ request }: ActionFunctionArgs) {
     }
   }
 
+  if (intent === "peek-number-series") {
+    const raw = formData.get("numberSeries");
+    if (typeof raw !== "string") {
+      return Response.json(
+        { peeked: false, error: "Number series settings are required." },
+        { status: 400 },
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return Response.json(
+        { peeked: false, error: "Invalid number series settings." },
+        { status: 400 },
+      );
+    }
+    const numberSeries = normalizeNumberSeries(parsed);
+    const peekRequestId = String(formData.get("peekRequestId") || "");
+    const peeked = await peekNumberSeriesSettingsState(
+      session.shop,
+      numberSeries,
+    );
+    return {
+      peeked: true,
+      peekRequestId,
+      section: "number-series" as const,
+      ...peeked,
+    };
+  }
+
   if (intent === "save-number-series") {
     const raw = formData.get("numberSeries");
     if (typeof raw !== "string") {
@@ -957,12 +1027,17 @@ export async function action({ request }: ActionFunctionArgs) {
       );
     }
 
-    const invoiceLast = await getLastInvoiceAllocatedSequence(session.shop);
+    const invoicePeek = await peekNextDocumentNumber(
+      session.shop,
+      "invoice",
+      numberSeries.invoice,
+    );
+    const invoiceLast = invoicePeek.lastAllocatedSequence;
     const invoiceEntry = numberSeries.invoice;
     const previousInvoice = previous.invoice;
     const invoiceSeriesChanged =
-      invoiceEntry.prefix !== previousInvoice.prefix ||
-      (invoiceEntry.suffix ?? "") !== (previousInvoice.suffix ?? "");
+      seriesKeyFromEntry(invoiceEntry) !==
+      seriesKeyFromEntry(previousInvoice);
     const invoiceStart = Number.parseInt(invoiceEntry.startingNumber, 10);
     const previousInvoiceStart = Number.parseInt(
       previousInvoice.startingNumber,
@@ -1159,6 +1234,7 @@ export default function SettingsPage() {
   const data = useLoaderData<typeof loader>();
   const { t, language } = useAdminI18n();
   const fetcher = useFetcher<typeof action>();
+  const peekFetcher = useFetcher<typeof action>();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedSection = searchParams.get("section");
   const initialSection = parseSettingsSection(requestedSection);
@@ -1257,12 +1333,19 @@ export default function SettingsPage() {
     null,
   );
   const handledFetcherDataRef = useRef<unknown>(null);
+  const handledPeekDataRef = useRef<unknown>(null);
+  const isNumberSeriesDirtyRef = useRef(false);
+  const numberSeriesPeekRequestIdRef = useRef(0);
+  const numberSeriesRef = useRef(numberSeries);
+  numberSeriesRef.current = numberSeries;
+  isNumberSeriesDirtyRef.current = isNumberSeriesDirty;
   const { currentPlanId: shellPlanId } = useAppPlan();
   const currentPlanId: PlanId =
     isPlanId(data.currentPlanId) ? data.currentPlanId : shellPlanId;
   const { guard: planGuard, modal: planUpgradeModal } =
     usePlanUpgradeModal(currentPlanId);
   const isSaving = fetcher.state !== "idle";
+  const isPeekingSeries = peekFetcher.state !== "idle";
   const isDirty =
     activeSection === "admin-language"
       ? false
@@ -1396,16 +1479,19 @@ export default function SettingsPage() {
   }, [data.emailTemplates]);
 
   useEffect(() => {
-    setNumberSeries(data.numberSeries);
     setSavedNumberSeries(data.numberSeries);
+    setInvoiceTestReset(data.invoiceTestReset);
+    // Keep unsaved numbering edits across failed-save revalidates.
+    if (isNumberSeriesDirtyRef.current) return;
+    setNumberSeries(data.numberSeries);
     setLastAllocatedSequence(data.lastAllocatedSequence);
     setLastAllocatedByModule(data.lastAllocatedByModule);
     setNextPreviewByModule(data.nextPreviewByModule);
     setReclaimableInvoiceSequence(data.reclaimableInvoiceSequence);
-    setInvoiceTestReset(data.invoiceTestReset);
     setInvoiceDigitWidth(data.invoiceDigitWidth);
     setIsNumberSeriesDirty(false);
     setIsEditingSeries(false);
+    setPreviewDrafts({});
   }, [
     data.numberSeries,
     data.nextPreviewByModule,
@@ -1417,14 +1503,66 @@ export default function SettingsPage() {
   ]);
 
   useEffect(() => {
+    if (peekFetcher.state !== "idle" || !peekFetcher.data) return;
+    if (handledPeekDataRef.current === peekFetcher.data) return;
+    handledPeekDataRef.current = peekFetcher.data;
+    if (!("peeked" in peekFetcher.data) || !peekFetcher.data.peeked) return;
+    const responseId = String(
+      "peekRequestId" in peekFetcher.data
+        ? peekFetcher.data.peekRequestId || ""
+        : "",
+    );
+    if (
+      responseId &&
+      responseId !== String(numberSeriesPeekRequestIdRef.current)
+    ) {
+      return;
+    }
+    if (
+      "lastAllocatedByModule" in peekFetcher.data &&
+      peekFetcher.data.lastAllocatedByModule
+    ) {
+      setLastAllocatedByModule(
+        peekFetcher.data.lastAllocatedByModule as Record<
+          NumberSeriesModuleId,
+          number | null
+        >,
+      );
+    }
+    if (
+      "nextPreviewByModule" in peekFetcher.data &&
+      peekFetcher.data.nextPreviewByModule
+    ) {
+      setNextPreviewByModule(
+        peekFetcher.data.nextPreviewByModule as Record<
+          NumberSeriesModuleId,
+          string
+        >,
+      );
+    }
+    if (
+      "reclaimableInvoiceSequence" in peekFetcher.data &&
+      (typeof peekFetcher.data.reclaimableInvoiceSequence === "number" ||
+        peekFetcher.data.reclaimableInvoiceSequence === null)
+    ) {
+      setReclaimableInvoiceSequence(peekFetcher.data.reclaimableInvoiceSequence);
+    }
+  }, [peekFetcher.state, peekFetcher.data]);
+
+  useEffect(() => {
     if (fetcher.state !== "idle" || !fetcher.data) return;
     if (handledFetcherDataRef.current === fetcher.data) return;
     handledFetcherDataRef.current = fetcher.data;
+
+    if ("peeked" in fetcher.data && fetcher.data.peeked) {
+      return;
+    }
 
     if ("error" in fetcher.data && fetcher.data.error) {
       if (typeof shopify !== "undefined" && shopify.toast) {
         shopify.toast.show(String(fetcher.data.error), { isError: true });
       }
+      // Stay in edit mode with entered values after a failed save.
       return;
     }
 
@@ -1701,39 +1839,92 @@ export default function SettingsPage() {
     setIsEmailTemplatesDirty(true);
   };
 
+  const requestNumberSeriesPeek = (series: NumberSeriesMap) => {
+    const peekRequestId = String(++numberSeriesPeekRequestIdRef.current);
+    peekFetcher.submit(
+      {
+        intent: "peek-number-series",
+        numberSeries: JSON.stringify(series),
+        peekRequestId,
+      },
+      { method: "post" },
+    );
+  };
+
   const updateSeriesEntry = (
     moduleId: NumberSeriesModuleId,
     updates: Partial<NumberSeriesEntry>,
   ) => {
-    setNumberSeries((current) => ({
-      ...current,
-      [moduleId]: {
-        ...current[moduleId],
-        ...updates,
-        ...(updates.startingNumber != null
-          ? {
-              startingNumber: String(updates.startingNumber).replace(/\D/g, ""),
-            }
-          : {}),
-      },
-    }));
+    const previous = numberSeriesRef.current[moduleId];
+    const seriesIdentityChanging =
+      (updates.prefix != null && updates.prefix !== previous.prefix) ||
+      (updates.suffix != null &&
+        (updates.suffix ?? "") !== (previous.suffix ?? ""));
+    const startingNumber =
+      updates.startingNumber != null
+        ? String(updates.startingNumber).replace(/\D/g, "")
+        : previous.startingNumber;
+    const startAt = Number.parseInt(startingNumber, 10);
+    const start =
+      Number.isFinite(startAt) && startAt >= 0 ? startAt : 1;
+
+    const nextEntry: NumberSeriesEntry = {
+      ...previous,
+      ...updates,
+      ...(updates.startingNumber != null ? { startingNumber } : {}),
+    };
+    if (seriesIdentityChanging) {
+      // Unused/new prefix must not inherit the previous series sequence.
+      nextEntry.nextSequence = start;
+      nextEntry.startingNumber = startingNumber;
+    }
+    const nextMap: NumberSeriesMap = {
+      ...numberSeriesRef.current,
+      [moduleId]: nextEntry,
+    };
+    setNumberSeries(nextMap);
     setIsNumberSeriesDirty(true);
+    if (seriesIdentityChanging) {
+      const digits = String(start).padStart(
+        Math.max(startingNumber.length, 1),
+        "0",
+      );
+      setPreviewDrafts((current) => ({ ...current, [moduleId]: digits }));
+      // Clear stale last/next until the matching peek returns.
+      setLastAllocatedByModule((current) => ({
+        ...current,
+        [moduleId]: null,
+      }));
+      setNextPreviewByModule((current) => ({
+        ...current,
+        [moduleId]: "",
+      }));
+      requestNumberSeriesPeek(nextMap);
+    }
   };
 
   const applyPreviewDraft = (moduleId: NumberSeriesModuleId, raw: string) => {
     setPreviewDrafts((current) => ({ ...current, [moduleId]: raw }));
     setIsNumberSeriesDirty(true);
     const entry = numberSeries[moduleId];
-    const digits = raw.replace(/\D/g, "");
+    const trimmed = raw.trim();
+    // Prefer stripping the selected prefix once so INV-000100 never becomes INV-INV-000100.
     const parsed =
-      parseNumberSeriesDigits(raw.trim(), entry) ||
-      parseNumberSeriesDigits(
-        `${entry.prefix}${raw.trim()}${entry.suffix ?? ""}`,
-        entry,
-      ) ||
-      (digits
-        ? { sequence: Number.parseInt(digits, 10), digitWidth: digits.length }
-        : null);
+      parseNumberSeriesDigits(trimmed, entry) ||
+      (trimmed &&
+      entry.prefix &&
+      !trimmed.toLowerCase().startsWith(entry.prefix.toLowerCase())
+        ? parseNumberSeriesDigits(
+            `${entry.prefix}${trimmed}${entry.suffix ?? ""}`,
+            entry,
+          )
+        : null) ||
+      (() => {
+        const digits = trimmed.replace(/\D/g, "");
+        return digits
+          ? { sequence: Number.parseInt(digits, 10), digitWidth: digits.length }
+          : null;
+      })();
     if (!parsed || !Number.isFinite(parsed.sequence)) return;
 
     // Keep the merchant's typed sequence even if already used — Save rejects it.
@@ -1759,14 +1950,23 @@ export default function SettingsPage() {
 
   const commitPreviewDraft = (moduleId: NumberSeriesModuleId) => {
     const entry = numberSeries[moduleId];
-    const label =
+    if (
       typeof entry.nextSequence === "number" &&
       Number.isFinite(entry.nextSequence)
-        ? formatNumberSeriesValue(entry, entry.nextSequence)
-        : previewForModule(moduleId);
+    ) {
+      const digits = String(Math.floor(entry.nextSequence)).padStart(
+        Math.max(entry.startingNumber.length, 1),
+        "0",
+      );
+      setPreviewDrafts((current) => ({
+        ...current,
+        [moduleId]: digits,
+      }));
+      return;
+    }
     setPreviewDrafts((current) => ({
       ...current,
-      [moduleId]: label,
+      [moduleId]: nextNumberDigits(moduleId),
     }));
   };
 
@@ -1935,7 +2135,11 @@ export default function SettingsPage() {
       return;
     }
     if (activeSection === "number-series") {
+      numberSeriesPeekRequestIdRef.current += 1;
       setNumberSeries(savedNumberSeries);
+      setLastAllocatedByModule(data.lastAllocatedByModule);
+      setNextPreviewByModule(data.nextPreviewByModule);
+      setReclaimableInvoiceSequence(data.reclaimableInvoiceSequence);
       setIsNumberSeriesDirty(false);
       setIsEditingSeries(false);
       setPreviewDrafts({});
@@ -1997,13 +2201,24 @@ export default function SettingsPage() {
             ),
           }
         : entry;
-    // While editing, show the merchant's typed next number even if already used.
-    if (
+    const typedPreview =
       isEditingSeries &&
       typeof padded.nextSequence === "number" &&
       Number.isFinite(padded.nextSequence)
-    ) {
-      return formatNumberSeriesValue(padded, padded.nextSequence);
+        ? formatNumberSeriesValue(padded, padded.nextSequence)
+        : null;
+    // Never present a protected typed number as the authoritative preview.
+    if (typedPreview) {
+      const typedError = nextNumberFieldError(
+        moduleId,
+        padded,
+        typedPreview,
+        last,
+        reclaimableInvoiceSequence,
+      );
+      if (!typedError) return typedPreview;
+      if (nextPreviewByModule[moduleId]) return nextPreviewByModule[moduleId];
+      return formatNumberSeriesNextPreview(padded, last);
     }
     return (
       nextPreviewByModule[moduleId] ||
@@ -2111,7 +2326,9 @@ export default function SettingsPage() {
                   : activeSection === "multi-currency" ||
                       activeSection === "download-links"
                     ? " settings-page--with-recommend settings-page--multi-currency"
-                    : " settings-page--with-recommend"
+                    : activeSection === "number-series"
+                      ? " settings-page--with-recommend settings-page--number-series"
+                      : " settings-page--with-recommend"
               }`}
               onKeyDown={stopInputShortcutPropagation}
             >
@@ -2913,13 +3130,23 @@ export default function SettingsPage() {
                             {isEditingSeries ? (
                               <Button
                                 onClick={() => {
+                                  numberSeriesPeekRequestIdRef.current += 1;
                                   setNumberSeries(savedNumberSeries);
+                                  setLastAllocatedByModule(
+                                    data.lastAllocatedByModule,
+                                  );
+                                  setNextPreviewByModule(
+                                    data.nextPreviewByModule,
+                                  );
+                                  setReclaimableInvoiceSequence(
+                                    data.reclaimableInvoiceSequence,
+                                  );
                                   setIsNumberSeriesDirty(false);
                                   setIsEditingSeries(false);
                                   setPreviewDrafts({});
                                   setInvoiceDigitWidth(data.invoiceDigitWidth);
                                 }}
-                                disabled={isSaving}
+                                disabled={isSaving || isPeekingSeries}
                               >
                                 {settingsT(language, "set.cancel")}
                               </Button>
@@ -2930,127 +3157,194 @@ export default function SettingsPage() {
                             )}
                           </InlineStack>
 
-                          <DataTable
-                            columnContentTypes={[
-                              "text",
-                              "text",
-                              "text",
-                              "text",
-                              "text",
-                              "text",
-                              "text",
-                            ]}
-                            headings={[
-                              settingsT(language, "set.colModule"),
-                              settingsT(language, "set.colPrefix"),
-                              settingsT(language, "set.colStarting"),
-                              settingsT(language, "set.colLastAllocated"),
-                              settingsT(language, "set.colNextNumber"),
-                              settingsT(language, "set.colPadding"),
-                              settingsT(language, "set.colPreview"),
-                            ]}
-                            rows={NUMBER_SERIES_MODULES.map((module) => {
+                          <div className="settings-number-series">
+                            {NUMBER_SERIES_MODULES.map((module) => {
                               const entry = numberSeries[module.id];
-                              return [
-                                <Text as="span" fontWeight="semibold" key={`label-${module.id}`}>
-                                  {settingsModuleLabel(language, module.id)}
-                                </Text>,
-                                isEditingSeries ? (
-                                  <TextField
-                                    key={`prefix-${module.id}`}
-                                    label={settingsT(language, "set.colPrefix")}
-                                    labelHidden
-                                    value={entry.prefix}
-                                    onChange={(value) =>
-                                      updateSeriesEntry(module.id, { prefix: value })
-                                    }
-                                    autoComplete="off"
-                                  />
-                                ) : (
-                                  entry.prefix || "—"
-                                ),
-                                isEditingSeries ? (
-                                  <TextField
-                                    key={`start-${module.id}`}
-                                    label={settingsT(language, "set.colStarting")}
-                                    labelHidden
-                                    value={entry.startingNumber}
-                                    onChange={(value) =>
-                                      updateSeriesEntry(module.id, {
-                                        startingNumber: value,
-                                      })
-                                    }
-                                    autoComplete="off"
-                                  />
-                                ) : (
-                                  entry.startingNumber
-                                ),
-                                lastAllocatedByModule[module.id] == null
-                                  ? "—"
-                                  : formatNumberSeriesValue(
-                                      entry,
-                                      lastAllocatedByModule[module.id]!,
-                                    ),
-                                isEditingSeries ? (
-                                  <TextField
-                                    key={`next-${module.id}`}
-                                    label={settingsT(language, "set.colNextNumber")}
-                                    labelHidden
-                                    value={
-                                      previewDrafts[module.id] ??
-                                      nextNumberDigits(module.id)
-                                    }
-                                    onChange={(value) =>
-                                      applyPreviewDraft(module.id, value)
-                                    }
-                                    onBlur={() => commitPreviewDraft(module.id)}
-                                    autoComplete="off"
-                                    error={(() => {
-                                      const last =
-                                        lastAllocatedByModule[module.id];
-                                      const parsed = Number.parseInt(
-                                        (
-                                          previewDrafts[module.id] ??
-                                          nextNumberDigits(module.id)
-                                        ).replace(/\D/g, ""),
-                                        10,
-                                      );
-                                      if (!Number.isFinite(parsed)) {
-                                        return settingsT(
-                                          language,
-                                          "set.invalidNumber",
-                                        );
-                                      }
-                                      if (
-                                        last != null &&
-                                        parsed <= last &&
-                                        !(
-                                          module.id === "invoice" &&
-                                          reclaimableInvoiceSequence === parsed
-                                        )
-                                      ) {
-                                        return settingsT(
-                                          language,
-                                          "set.protectedNumber",
-                                        );
-                                      }
-                                      return undefined;
-                                    })()}
-                                  />
-                                ) : (
-                                  nextNumberDigits(module.id)
-                                ),
-                                String(entry.startingNumber.replace(/\D/g, "").length || 1),
-                                <BlockStack gap="050" key={`preview-text-${module.id}`}>
-                                  {livePreviewLines(module.id).map((line) => (
-                                    <Text as="span" fontWeight="semibold" key={line}>
-                                      {line}
-                                    </Text>
-                                  ))}
-                                </BlockStack>,
-                              ];
+                              const last = lastAllocatedByModule[module.id];
+                              const nextRaw =
+                                previewDrafts[module.id] ??
+                                nextNumberDigits(module.id);
+                              const nextError = isEditingSeries
+                                ? nextNumberFieldError(
+                                    module.id,
+                                    entry,
+                                    nextRaw,
+                                    last ?? null,
+                                    reclaimableInvoiceSequence,
+                                  )
+                                : undefined;
+                              const padding = String(
+                                entry.startingNumber.replace(/\D/g, "").length ||
+                                  1,
+                              );
+                              return (
+                                <div
+                                  className="settings-number-series__doc"
+                                  key={module.id}
+                                >
+                                  <Text as="h3" variant="headingSm">
+                                    {settingsModuleLabel(language, module.id)}
+                                  </Text>
+                                  <div className="settings-number-series__fields">
+                                    <div className="settings-number-series__field settings-number-series__field--prefix">
+                                      {isEditingSeries ? (
+                                        <TextField
+                                          label={settingsT(
+                                            language,
+                                            "set.colPrefix",
+                                          )}
+                                          value={entry.prefix}
+                                          onChange={(value) =>
+                                            updateSeriesEntry(module.id, {
+                                              prefix: value,
+                                            })
+                                          }
+                                          autoComplete="off"
+                                        />
+                                      ) : (
+                                        <BlockStack gap="100">
+                                          <Text as="span" tone="subdued">
+                                            {settingsT(
+                                              language,
+                                              "set.colPrefix",
+                                            )}
+                                          </Text>
+                                          <Text as="span" fontWeight="semibold">
+                                            {entry.prefix || "—"}
+                                          </Text>
+                                        </BlockStack>
+                                      )}
+                                    </div>
+                                    <div className="settings-number-series__field settings-number-series__field--starting">
+                                      {isEditingSeries ? (
+                                        <TextField
+                                          label={settingsT(
+                                            language,
+                                            "set.colStarting",
+                                          )}
+                                          value={entry.startingNumber}
+                                          onChange={(value) =>
+                                            updateSeriesEntry(module.id, {
+                                              startingNumber: value,
+                                            })
+                                          }
+                                          autoComplete="off"
+                                        />
+                                      ) : (
+                                        <BlockStack gap="100">
+                                          <Text as="span" tone="subdued">
+                                            {settingsT(
+                                              language,
+                                              "set.colStarting",
+                                            )}
+                                          </Text>
+                                          <Text as="span" fontWeight="semibold">
+                                            {entry.startingNumber}
+                                          </Text>
+                                        </BlockStack>
+                                      )}
+                                    </div>
+                                    <div className="settings-number-series__field settings-number-series__field--last">
+                                      <BlockStack gap="100">
+                                        <Text as="span" tone="subdued">
+                                          {settingsT(
+                                            language,
+                                            "set.colLastAllocated",
+                                          )}
+                                        </Text>
+                                        <Text as="span" fontWeight="semibold">
+                                          {last == null
+                                            ? "—"
+                                            : formatNumberSeriesValue(
+                                                entry,
+                                                last,
+                                              )}
+                                        </Text>
+                                      </BlockStack>
+                                    </div>
+                                    <div className="settings-number-series__field settings-number-series__field--next">
+                                      {isEditingSeries ? (
+                                        <div
+                                          className={
+                                            nextError
+                                              ? "settings-number-series__input-wrap settings-number-series__input-wrap--error"
+                                              : "settings-number-series__input-wrap"
+                                          }
+                                        >
+                                          <TextField
+                                            label={settingsT(
+                                              language,
+                                              "set.colNextNumber",
+                                            )}
+                                            value={nextRaw}
+                                            onChange={(value) =>
+                                              applyPreviewDraft(
+                                                module.id,
+                                                value,
+                                              )
+                                            }
+                                            onBlur={() =>
+                                              commitPreviewDraft(module.id)
+                                            }
+                                            autoComplete="off"
+                                            error={nextError}
+                                          />
+                                        </div>
+                                      ) : (
+                                        <BlockStack gap="100">
+                                          <Text as="span" tone="subdued">
+                                            {settingsT(
+                                              language,
+                                              "set.colNextNumber",
+                                            )}
+                                          </Text>
+                                          <Text as="span" fontWeight="semibold">
+                                            {nextNumberDigits(module.id)}
+                                          </Text>
+                                        </BlockStack>
+                                      )}
+                                    </div>
+                                    <div className="settings-number-series__field settings-number-series__field--padding">
+                                      <BlockStack gap="100">
+                                        <Text as="span" tone="subdued">
+                                          {settingsT(
+                                            language,
+                                            "set.colPadding",
+                                          )}
+                                        </Text>
+                                        <Text as="span" fontWeight="semibold">
+                                          {padding}
+                                        </Text>
+                                      </BlockStack>
+                                    </div>
+                                    <div className="settings-number-series__field settings-number-series__field--preview">
+                                      <BlockStack gap="100">
+                                        <Text as="span" tone="subdued">
+                                          {settingsT(
+                                            language,
+                                            "set.colPreview",
+                                          )}
+                                        </Text>
+                                        <BlockStack gap="050">
+                                          {livePreviewLines(module.id).map(
+                                            (line) => (
+                                              <Text
+                                                as="span"
+                                                fontWeight="semibold"
+                                                key={line}
+                                              >
+                                                {line}
+                                              </Text>
+                                            ),
+                                          )}
+                                        </BlockStack>
+                                      </BlockStack>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
                             })}
-                          />
+                          </div>
 
                           {isNumberSeriesDirty ? (
                             <Text as="p" tone="subdued">
@@ -3094,11 +3388,26 @@ export default function SettingsPage() {
                               {settingsT(language, "set.resetEligibility")}:{" "}
                               {invoiceTestReset.eligible
                                 ? settingsT(language, "set.resetEligible")
-                                : invoiceTestReset.reason}
+                                : settingsT(language, "set.resetProtected")}
                             </Text>
-                            {invoiceTestReset.alternative ? (
+                            {!invoiceTestReset.eligible ? (
                               <Banner tone="warning">
+                                <p>{invoiceTestReset.reason}</p>
+                              </Banner>
+                            ) : null}
+                            {invoiceTestReset.alternative ? (
+                              <Banner tone="info">
                                 <p>{invoiceTestReset.alternative}</p>
+                              </Banner>
+                            ) : null}
+                            {isNumberSeriesDirty ? (
+                              <Banner tone="warning">
+                                <p>
+                                  {settingsT(
+                                    language,
+                                    "set.resetBlockedUnsaved",
+                                  )}
+                                </p>
                               </Banner>
                             ) : null}
                             <InlineStack>
@@ -3106,7 +3415,9 @@ export default function SettingsPage() {
                                 tone="critical"
                                 disabled={
                                   !invoiceTestReset.eligible ||
-                                  fetcher.state !== "idle"
+                                  isNumberSeriesDirty ||
+                                  isSaving ||
+                                  isPeekingSeries
                                 }
                                 onClick={() => setResetModalOpen(true)}
                               >
