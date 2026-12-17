@@ -52,16 +52,26 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
     );
     assert.equal(first, "INV-0001");
 
-    const archived = await unmarkOrdersInvoiced(shopA, [order1]);
-    assert.equal(archived, 1);
+    await assert.rejects(() => unmarkOrdersInvoiced(shopA, [order1]));
+    await voidOrdersInvoice(shopA, [order1]);
+    const deleted = await unmarkOrdersInvoiced(shopA, [order1]);
+    assert.equal(deleted, 1);
     const stillThere = await prisma.$queryRaw<
-      Array<{ documentNumber: string; archivedAt: Date | null }>
+      Array<{ documentNumber: string }>
     >`
-      SELECT "documentNumber", "archivedAt" FROM "OrderInvoiceStatus"
+      SELECT "documentNumber" FROM "OrderInvoiceStatus"
       WHERE shop = ${shopA} AND "orderGid" = ${order1}
     `;
-    assert.equal(stillThere[0]?.documentNumber, first);
-    assert.equal(Boolean(stillThere[0]?.archivedAt), true);
+    assert.equal(stillThere.length, 0);
+    const reserved = await prisma.$queryRaw<
+      Array<{ documentNumber: string; lifecycleStatus: string }>
+    >`
+      SELECT "documentNumber", "lifecycleStatus"
+      FROM "DocumentNumberReservation"
+      WHERE shop = ${shopA} AND "documentNumber" = ${first}
+    `;
+    assert.equal(reserved[0]?.documentNumber, first);
+    assert.equal(reserved[0]?.lifecycleStatus, "deleted");
 
     await prisma.$executeRaw`
       INSERT INTO "DocumentEventLog" (
@@ -69,9 +79,6 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
       ) VALUES (
         'evt-a-1', ${shopA}, 'downloaded', 'invoice', ${first}, CURRENT_TIMESTAMP
       )
-    `;
-    await prisma.$executeRaw`
-      DELETE FROM "OrderInvoiceStatus" WHERE shop = ${shopA} AND "orderGid" = ${order1}
     `;
     const recoveredLast = await getLastInvoiceAllocatedSequence(shopA);
     assert.equal(recoveredLast, 1);
@@ -210,9 +217,6 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
       voidOrdersInvoice,
       unmarkOrdersInvoiced,
     } = await import("../app/order-invoice-status.server.ts");
-    const { restoreArchivedInvoices } = await import(
-      "../app/invoice-lifecycle.server.ts"
-    );
     const { markOrderCreditNote } = await import(
       "../app/order-credit-note-status.server.ts"
     );
@@ -415,15 +419,12 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
     assert.equal(originalNotes.every((row) => row.invoiceId === creditedInvoiceId), true);
     assert.equal(replacementNotes[0]?.invoiceId, replacementId.id);
 
-    await unmarkOrdersInvoiced(shop, [creditedOrder]);
-    const archived = await prisma.$queryRaw<Array<{ id: string }>>`
-      SELECT id FROM "OrderInvoiceStatus"
-      WHERE shop = ${shop} AND "orderGid" = ${creditedOrder} AND "archivedAt" IS NOT NULL
+    await assert.rejects(() => unmarkOrdersInvoiced(shop, [creditedOrder]));
+    const remainingIssued = await prisma.$queryRaw<Array<{ count: number }>>`
+      SELECT COUNT(*)::int AS count FROM "OrderInvoiceStatus"
+      WHERE shop = ${shop} AND "orderGid" = ${creditedOrder}
     `;
-    const restoreRace = await Promise.all(
-      archived.map((row) => restoreArchivedInvoices(shop, [row.id])),
-    );
-    assert.equal(restoreRace.flat().some((row) => row.ok), true);
+    assert.equal((remainingIssued[0]?.count ?? 0) > 0, true);
 
     const other = await markOrderCreditNote(otherShop, creditedOrder, {
       invoiceId: creditedInvoiceId,
@@ -455,7 +456,7 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
 
   });
 
-  it("keeps the mandatory invoice fixture continuous through replacement and restore", async () => {
+  it("keeps the mandatory invoice fixture continuous through replacement and delete", async () => {
     const prisma = (await import("../app/db.server.ts")).default;
     const {
       markOrderInvoicedWithSnapshot,
@@ -463,9 +464,6 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
       unmarkOrdersInvoiced,
       ensureInvoiceDocumentNumbers,
     } = await import("../app/order-invoice-status.server.ts");
-    const { restoreArchivedInvoices } = await import(
-      "../app/invoice-lifecycle.server.ts"
-    );
     const { peekNextDocumentNumber } = await import(
       "../app/transaction-number.server.ts"
     );
@@ -533,31 +531,23 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
     const nextBefore = await peekInvoice();
     assert.equal(nextBefore.sequence, issued.length + 1);
 
-    await unmarkOrdersInvoiced(shop, [originalOrder]);
-    const archiveOnly = await markOrderInvoicedWithSnapshot(
+    await assert.rejects(() => unmarkOrdersInvoiced(shop, [originalOrder]));
+    const stillIssued = await markOrderInvoicedWithSnapshot(
       shop,
       originalOrder,
       snapshot(originalOrder),
     );
-    assert.equal(archiveOnly, original);
-    await restoreArchivedInvoices(
-      shop,
-      (
-        await prisma.$queryRaw<Array<{ id: string }>>`
-          SELECT id FROM "OrderInvoiceStatus"
-          WHERE shop = ${shop} AND "orderGid" = ${originalOrder}
-        `
-      ).map((row) => row.id),
-    );
+    assert.equal(stillIssued, original);
 
     await voidOrdersInvoice(shop, [originalOrder]);
     await unmarkOrdersInvoiced(shop, [originalOrder]);
-    const webhookReplay = await markOrderInvoicedWithSnapshot(
-      shop,
-      originalOrder,
-      snapshot(originalOrder),
+    await assert.rejects(() =>
+      markOrderInvoicedWithSnapshot(
+        shop,
+        originalOrder,
+        snapshot(originalOrder),
+      ),
     );
-    assert.equal(webhookReplay, original);
     const replacement = await markOrderInvoicedWithSnapshot(
       shop,
       originalOrder,
@@ -567,33 +557,20 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
     assert.notEqual(replacement, original);
     const nextAfterReplacement = await peekInvoice();
     assert.equal(nextAfterReplacement.sequence, nextBefore.sequence + 1);
-
-    const originalRow = (
-      await prisma.$queryRaw<
-        Array<{ id: string; documentNumber: string; voidedAt: Date | null }>
-      >`
-        SELECT id, "documentNumber", "voidedAt"
-        FROM "OrderInvoiceStatus"
-        WHERE shop = ${shop}
-          AND "orderGid" = ${originalOrder}
-          AND "documentNumber" = ${original}
-      `
-    )[0]!;
-    const restored = await restoreArchivedInvoices(shop, [originalRow.id]);
-    assert.equal(restored[0]?.ok, true);
-    const originalAfter = (
-      await prisma.$queryRaw<
-        Array<{ documentNumber: string; voidedAt: Date | null }>
-      >`
-        SELECT "documentNumber", "voidedAt"
-        FROM "OrderInvoiceStatus"
-        WHERE shop = ${shop} AND id = ${originalRow.id}
-      `
-    )[0]!;
-    assert.equal(originalAfter.documentNumber, original);
-    assert.equal(Boolean(originalAfter.voidedAt), true);
-    const nextAfterRestore = await peekInvoice();
-    assert.equal(nextAfterRestore.sequence, nextAfterReplacement.sequence);
+    const originalGone = await prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM "OrderInvoiceStatus"
+      WHERE shop = ${shop} AND "documentNumber" = ${original}
+    `;
+    assert.equal(originalGone.length, 0);
+    const originalReservation = await prisma.$queryRaw<
+      Array<{ lifecycleStatus: string }>
+    >`
+      SELECT "lifecycleStatus" FROM "DocumentNumberReservation"
+      WHERE shop = ${shop} AND "documentNumber" = ${original}
+    `;
+    assert.equal(originalReservation[0]?.lifecycleStatus, "deleted");
+    const nextAfterDelete = await peekInvoice();
+    assert.equal(nextAfterDelete.sequence, nextAfterReplacement.sequence);
 
     const beforePrint = await peekInvoice();
     await ensureInvoiceDocumentNumbers(shop, [originalOrder]);

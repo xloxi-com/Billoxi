@@ -391,10 +391,10 @@ const BULK_CONFIRM_COPY: Record<
     confirm: "Download",
   },
   "delete-invoice": {
-    title: "Archive / Remove from List?",
+    title: "Delete invoice?",
     message:
-      "Issued invoices are removed from the active list and archived. The invoice number, financial snapshot, payments, and audit history stay on record. Drafts are deleted permanently.",
-    confirm: "Archive / Remove from List",
+      "Eligible invoices are permanently deleted. Issued invoices must be voided or credited first. Invoice numbers stay reserved and are never reused. Shopify orders, payments, refunds, and credit notes stay on record.",
+    confirm: "Delete",
   },
   "delete-credit-note": {
     title: "Delete credit note?",
@@ -429,7 +429,7 @@ const BULK_CONFIRM_COPY: Record<
   "void-invoice": {
     title: "Void invoice?",
     message:
-      "Are you sure you want to void this invoice? The invoice stays on record and can be archived later.",
+      "Are you sure you want to void this invoice? The invoice stays on record and can be deleted later if retention rules allow.",
     confirm: "Void",
   },
 };
@@ -534,7 +534,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     intent !== "save-as-draft" &&
     intent !== "finalize-draft" &&
     intent !== "delete-invoice" &&
-    intent !== "restore-invoice" &&
     intent !== "delete-credit-note" &&
     intent !== "delete-packing-slip" &&
     intent !== "delete-return" &&
@@ -680,56 +679,39 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   if (intent === "delete-invoice") {
     const gids = orderIds.map((orderId) => toOrderGid(orderId));
+    const confirmTestInvoice =
+      String(formData.get("confirmTestInvoice") || "") === "1";
     let results;
     try {
-      results = await unmarkOrdersInvoicedDetailed(session.shop, gids);
+      results = await unmarkOrdersInvoicedDetailed(session.shop, gids, {
+        confirmTestInvoice,
+      });
     } catch (error) {
       const message =
-        error instanceof Error ? error.message : "Failed to archive invoice";
+        error instanceof Error ? error.message : "Failed to delete invoice";
       return Response.json({ ok: false, error: message }, { status: 400 });
     }
-    const archived = results.filter((row) => row.ok).length;
-    if (archived === 0) {
+    const deleted = results.filter((row) => row.ok).length;
+    if (deleted === 0) {
       return Response.json(
         {
           ok: false,
-          error: results[0]?.error || "Invoice could not be archived.",
+          error: results[0]?.error || "Invoice could not be deleted.",
           results,
         },
         { status: 400 },
       );
     }
-    // Lock install/auto paid-order backfill so archived invoices stay gone.
+    // Lock install/auto paid-order backfill so deleted invoices stay gone.
     await ensureInvoiceOrderNumbersSynced(session.shop);
     invalidateSalesOrdersCache(session.shop);
     return Response.json({
       ok: true,
-      deleted: archived,
-      archived,
+      deleted,
       results,
       document: "delete-invoice" as const,
       orderId: orderIds[0] ?? null,
       orderIds,
-    });
-  }
-
-  if (intent === "restore-invoice") {
-    const invoiceIds = formData
-      .getAll("invoiceIds")
-      .map((value) => String(value).trim())
-      .filter(Boolean);
-    const { restoreArchivedInvoices } = await import(
-      "../invoice-lifecycle.server"
-    );
-    const results = await restoreArchivedInvoices(session.shop, invoiceIds);
-    const restored = results.filter((row) => row.ok && row.action === "restored")
-      .length;
-    invalidateSalesOrdersCache(session.shop);
-    return Response.json({
-      ok: restored > 0,
-      restored,
-      results,
-      document: "restore-invoice" as const,
     });
   }
 
@@ -860,6 +842,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
             admin,
             shop: session.shop,
             orderGid: gid,
+            allowReplacement: true,
           });
           invoiceNumbers![orderId] = documentNumber;
           invoiceNumbers![gid] = documentNumber;
@@ -1897,7 +1880,7 @@ export default function SalesOrderPage() {
                                 ? "Are you sure you want to open an email draft for this invoice?"
                                 : confirmAction === "delete-invoice" &&
                                     selectedResources.length > 1
-                                  ? `Are you sure you want to delete ${selectedResources.length} invoices? Sales orders will stay; only the invoice records are removed.`
+                                  ? `Are you sure you want to delete ${selectedResources.length} invoices? Eligible invoices are permanently deleted. Issued invoices must be voided or credited first. Sales orders, payments, and credit notes stay.`
                                   : confirmAction === "delete-credit-note" &&
                                       selectedResources.length > 1
                                     ? `Are you sure you want to delete ${selectedResources.length} credit notes? Invoices and sales orders will stay.`
@@ -2213,27 +2196,12 @@ export default function SalesOrderPage() {
       onAction: () => setConfirmAction("void-invoice"),
       disabled: isBusy || !canVoidInvoice,
     });
-    if (data.invoiceLifecycle === "archived") {
-      actions.push({
-        content: "Restore",
-        onAction: () => {
-          const formData = new FormData();
-          formData.set("intent", "restore-invoice");
-          for (const order of selectedOrders) {
-            if (order.invoiceId) formData.append("invoiceIds", order.invoiceId);
-          }
-          convertFetcher.submit(formData, { method: "post" });
-        },
-        disabled: isBusy || selectedResources.length === 0,
-      });
-    } else {
-      actions.push({
-        content: "Archive / Remove from List",
-        onAction: () => setConfirmAction("delete-invoice"),
-        disabled: isBusy || !canDeleteInvoice,
-        destructive: true,
-      });
-    }
+    actions.push({
+      content: "Delete",
+      onAction: () => setConfirmAction("delete-invoice"),
+      disabled: isBusy || !canDeleteInvoice,
+      destructive: true,
+    });
 
     return actions;
   }, [
@@ -2259,7 +2227,6 @@ export default function SalesOrderPage() {
     openOrderDocument,
     planGuard,
     convertFetcher,
-    data.invoiceLifecycle,
     selectedOrders,
     selectedResources.length,
     t,
@@ -2328,8 +2295,8 @@ export default function SalesOrderPage() {
         const count = result.deleted ?? 1;
         shopify.toast.show(
           count > 1
-            ? `Archived ${count} invoices`
-            : "Invoice archived",
+            ? `Deleted ${count} invoices`
+            : "Invoice deleted",
         );
       } else if (result.document === "delete-credit-note") {
         const count = result.deleted ?? 1;
@@ -2791,11 +2758,8 @@ export default function SalesOrderPage() {
             : isDraftList
               ? DRAFT_LIST_VIEWS
               : INVOICE_LIST_VIEWS
-          ).findIndex((view) =>
-            isInvoiceList && data.invoiceLifecycle === "archived"
-              ? view.id === "archived"
-              : view.id !== "archived" &&
-                view.payment === (data.paymentStatus || ""),
+          ).findIndex(
+            (view) => view.payment === (data.paymentStatus || ""),
           ),
         )
       : Math.max(
@@ -3848,7 +3812,6 @@ export default function SalesOrderPage() {
                     INVOICED_VIEW_INDEX >= 0 ? INVOICED_VIEW_INDEX : 4,
                   ),
                   payment,
-                  lifecycle: view?.id === "archived" ? "archived" : "",
                 });
                 return;
               }

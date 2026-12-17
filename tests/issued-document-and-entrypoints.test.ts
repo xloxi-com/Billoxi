@@ -88,6 +88,8 @@ describe("current Sales Order entry points", () => {
     assert.match(list, /totalsPolicy: "current"/);
     assert.match(invoice, /totalsPolicy: "original"/);
     assert.match(invoice, /overlayInvoiceSnapshotListTotals/);
+    const snapshot = readFileSync("app/invoice-snapshot.server.ts", "utf8");
+    assert.doesNotMatch(snapshot, /AND "archivedAt" IS NULL/);
     assert.match(convertDetail, /issueInvoiceFromCurrentSalesOrder/);
     assert.match(convertDetail, /loadIssuedInvoiceDocument/);
     assert.match(paidWebhook, /issueInvoiceFromCurrentSalesOrder/);

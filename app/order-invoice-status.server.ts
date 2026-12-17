@@ -31,12 +31,15 @@ import {
   withBoundedDatabaseRetry,
 } from "./db-retry.server";
 import {
-  archiveInvoicesForOrders,
   canIssueReplacementInvoice,
+  deleteInvoicesForOrders,
+  ISSUED_INVOICE_DELETE_BLOCKED,
   loadInvoicesForOrder,
   markInvoiceCredited,
+  orderHasDeletedInvoiceHistory,
   pickCurrentInvoice,
   pickInvoiceForLegacyLink,
+  type InvoiceActionResult,
   type InvoiceLifecycleRow,
 } from "./invoice-lifecycle.server";
 
@@ -306,7 +309,6 @@ export async function getAllInvoicedMeta(
       SELECT id, "orderGid", "invoicedAt", "createdAt", "updatedAt", "documentNumber", sequence, "customerNote", terms, "voidedAt", "archivedAt", "replacesInvoiceId", "lifecycleStatus"
       FROM "OrderInvoiceStatus"
       WHERE shop = ${shop}
-        AND "archivedAt" IS NULL
       ORDER BY "createdAt" DESC
     `;
   } catch (error) {
@@ -331,32 +333,13 @@ export async function getAllInvoicedMeta(
   return invoiced;
 }
 
-export async function getAllArchivedInvoicedMeta(
-  shop: string,
-): Promise<Map<string, InvoicedOrderMeta>> {
-  const invoiced = new Map<string, InvoicedOrderMeta>();
-  const rows = await prisma.$queryRaw<OrderInvoiceNumberRow[]>`
-    SELECT id, "orderGid", "invoicedAt", "createdAt", "updatedAt", "documentNumber", sequence, "customerNote", terms, "voidedAt", "archivedAt", "replacesInvoiceId", "lifecycleStatus"
-    FROM "OrderInvoiceStatus"
-    WHERE shop = ${shop}
-      AND "archivedAt" IS NOT NULL
-    ORDER BY "createdAt" DESC
-  `;
-  for (const row of rows) {
-    if (!invoiced.has(row.orderGid)) {
-      invoiced.set(row.orderGid, mapInvoicedMetaRow(row));
-    }
-  }
-  return invoiced;
-}
-
 /** All order GIDs marked invoiced for this shop (newest created first). */
 export async function getAllInvoicedOrderGids(
   shop: string,
 ): Promise<string[]> {
   if (hasInvoiceDelegate()) {
     const rows = await prisma.orderInvoiceStatus.findMany({
-      where: { shop, archivedAt: null },
+      where: { shop },
       select: { orderGid: true },
       orderBy: { createdAt: "desc" },
     });
@@ -367,7 +350,6 @@ export async function getAllInvoicedOrderGids(
     SELECT "orderGid"
     FROM "OrderInvoiceStatus"
     WHERE shop = ${shop}
-      AND "archivedAt" IS NULL
     ORDER BY "createdAt" DESC
   `;
   return [...new Set(rows.map((row) => row.orderGid))];
@@ -633,6 +615,7 @@ export async function markOrderInvoicedWithSnapshot(
             documentNumber: active.documentNumber,
             sequence: null as number | null,
             created: false,
+            blocked: false,
           };
         }
 
@@ -642,7 +625,28 @@ export async function markOrderInvoicedWithSnapshot(
             documentNumber: historical[historical.length - 1]!.documentNumber!,
             sequence: null,
             created: false,
+            blocked: false,
           };
+        }
+
+        if (existing.length === 0 && !allowReplacement) {
+          const deletedHistory = await tx.$queryRaw<Array<{ id: string }>>`
+            SELECT id
+            FROM "DocumentNumberReservation"
+            WHERE shop = ${shop}
+              AND "documentType" = 'invoice'
+              AND "orderGid" = ${orderGid}
+              AND "lifecycleStatus" = 'deleted'
+            LIMIT 1
+          `;
+          if (deletedHistory[0]) {
+            return {
+              documentNumber: "",
+              sequence: null,
+              created: false,
+              blocked: true,
+            };
+          }
         }
 
         if (historical.length > 0 && allowReplacement) {
@@ -739,9 +743,15 @@ export async function markOrderInvoicedWithSnapshot(
           documentNumber: allocated.documentNumber,
           sequence: allocated.sequence,
           created: true,
+          blocked: false,
         };
       }));
 
+      if (issued.blocked) {
+        throw new Error(
+          "A delayed or automatic event cannot recreate a deliberately deleted invoice. Convert the sales order explicitly to issue the next invoice.",
+        );
+      }
       if (issued.created && issued.sequence != null) {
         await raiseNumberSeriesNextSequence(shop, "invoice", issued.sequence + 1);
         await persistInvoiceNumberHighWater(shop, issued.sequence);
@@ -762,33 +772,36 @@ export async function markOrderInvoicedWithSnapshot(
   throw new Error("Invoice number could not be allocated.");
 }
 
-const ISSUED_INVOICE_DELETE_BLOCKED =
-  "Issued invoices are archived, not destroyed. Their number, financial snapshot, and audit history stay on record.";
-
 /** Clear invoiced flags (e.g. after fixing false positives from sales-order print). */
 export async function clearAllOrderInvoiceStatuses() {
   throw new Error(ISSUED_INVOICE_DELETE_BLOCKED);
 }
 
-/** Archive issued invoices. Drafts are deleted separately. Numbers are never reused. */
-export async function unmarkOrdersInvoiced(shop: string, orderGids: string[]) {
+/** Permanently delete eligible invoices. Drafts are deleted separately. Numbers are never reused. */
+export async function unmarkOrdersInvoiced(
+  shop: string,
+  orderGids: string[],
+  options?: { confirmTestInvoice?: boolean },
+) {
   const gids = orderGids.map((gid) => gid.trim()).filter(Boolean);
   if (gids.length === 0) return 0;
-  const results = await archiveInvoicesForOrders(shop, gids);
-  const archived = results.filter((row) => row.ok).length;
-  if (archived === 0) {
-    throw new Error(results[0]?.error || "Invoice could not be archived.");
+  const results = await deleteInvoicesForOrders(shop, gids, options);
+  const deleted = results.filter((row) => row.ok).length;
+  if (deleted === 0) {
+    throw new Error(results[0]?.error || "Invoice could not be deleted.");
   }
-  return archived;
+  return deleted;
 }
 
 export async function unmarkOrdersInvoicedDetailed(
   shop: string,
   orderGids: string[],
-) {
-  return archiveInvoicesForOrders(
+  options?: { confirmTestInvoice?: boolean },
+): Promise<InvoiceActionResult[]> {
+  return deleteInvoicesForOrders(
     shop,
     orderGids.map((gid) => gid.trim()).filter(Boolean),
+    options,
   );
 }
 
@@ -822,7 +835,13 @@ export async function voidOrdersInvoice(shop: string, orderGids: string[]) {
   return invoiceIds.length;
 }
 
-export { canIssueReplacementInvoice, loadInvoicesForOrder, markInvoiceCredited, pickInvoiceForLegacyLink };
+export {
+  canIssueReplacementInvoice,
+  loadInvoicesForOrder,
+  markInvoiceCredited,
+  orderHasDeletedInvoiceHistory,
+  pickInvoiceForLegacyLink,
+};
 
 export type UpdateInvoiceDetailsInput = {
   documentNumber: string;

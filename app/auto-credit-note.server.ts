@@ -59,9 +59,7 @@ export async function maybeAutoCreateCreditNote(
   }
 
   const invoices = await loadInvoicesForOrder(shop, orderGid);
-  const currentInvoice = pickCurrentInvoice(
-    invoices.filter((row) => !row.archivedAt),
-  );
+  const currentInvoice = pickCurrentInvoice(invoices);
   if (!currentInvoice) {
     return { created: false, skipped: "no-invoice" };
   }

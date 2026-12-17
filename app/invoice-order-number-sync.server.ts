@@ -410,7 +410,12 @@ export async function syncInvoiceOrderNumbersForShop(
         admin,
         shop,
         orderGid,
+        automatic: true,
       });
+      if (!documentNumber) {
+        skipped += 1;
+        continue;
+      }
       assigned += 1;
       lastNumber = documentNumber;
     }

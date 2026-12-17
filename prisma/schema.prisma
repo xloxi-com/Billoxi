@@ -120,7 +120,7 @@ model OrderInvoiceStatus {
   customerNote   String?
   terms          String?
   voidedAt       DateTime?
-  /// Removed from the active invoice list. Record, number, and snapshot stay.
+  /// Legacy archive marker. Existing rows stay accessible; new deletes remove the invoice row.
   archivedAt     DateTime?
   /// Previous invoice this replacement was issued against.
   replacesInvoiceId String?

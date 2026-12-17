@@ -1,5 +1,8 @@
 import prisma from "./db.server";
-import { markReservationLifecycle } from "./transaction-number.server";
+import {
+  RetryableDatabaseError,
+  withBoundedDatabaseRetry,
+} from "./db-retry.server";
 
 export type InvoiceLifecycleRow = {
   id: string;
@@ -24,9 +27,18 @@ export type InvoiceActionResult = {
   invoiceId: string | null;
   documentNumber: string | null;
   ok: boolean;
-  action: "archived" | "restored" | "deleted-draft" | "skipped" | "failed";
+  action: "deleted" | "deleted-draft" | "skipped" | "failed";
   error?: string;
 };
+
+export const ISSUED_INVOICE_DELETE_BLOCKED =
+  "Issued invoices cannot be permanently deleted. Void or fully credit the invoice first, then delete it if retention rules allow.";
+
+export const CREDIT_NOTE_BLOCKS_INVOICE_DELETE =
+  "This invoice has a credit note. Handle the credit note first. Credit notes, payments, refunds, and Shopify orders are not deleted with the invoice.";
+
+export const TEST_INVOICE_CONFIRMATION_REQUIRED =
+  "Issued invoices are retained. Confirm this is a test invoice before permanent deletion, or void or credit it first.";
 
 function isMissingLifecycleColumnError(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
@@ -107,13 +119,9 @@ export async function loadInvoiceById(
 export function pickCurrentInvoice(
   rows: InvoiceLifecycleRow[],
 ): InvoiceLifecycleRow | null {
-  const active = [...rows]
-    .reverse()
-    .find((row) => isActiveBillingInvoice(row) && !row.archivedAt);
+  const active = [...rows].reverse().find((row) => isActiveBillingInvoice(row));
   if (active) return active;
-  const unarchived = [...rows].reverse().find((row) => !row.archivedAt);
-  if (unarchived) return unarchived;
-  return rows[0] ?? null;
+  return [...rows].reverse()[0] ?? null;
 }
 
 export function pickInvoiceForLegacyLink(
@@ -165,6 +173,20 @@ export async function invoiceHasCreditNote(
     WHERE shop = ${shop}
       AND "invoiceId" = ${invoiceId}
       AND "voidedAt" IS NULL
+    LIMIT 1
+  `;
+  return Boolean(rows[0]);
+}
+
+async function invoiceHasAnyCreditNote(
+  shop: string,
+  invoiceId: string,
+): Promise<boolean> {
+  const rows = await prisma.$queryRaw<Array<{ id: string }>>`
+    SELECT id
+    FROM "OrderCreditNoteStatus"
+    WHERE shop = ${shop}
+      AND "invoiceId" = ${invoiceId}
     LIMIT 1
   `;
   return Boolean(rows[0]);
@@ -239,55 +261,122 @@ export async function canIssueReplacementInvoice(
   };
 }
 
-export async function archiveInvoicesForOrders(
+export type InvoiceDeletionDecision = {
+  allowed: boolean;
+  reason: string;
+};
+
+export async function evaluateInvoiceDeletion(
   shop: string,
-  orderGids: string[],
-): Promise<InvoiceActionResult[]> {
-  const results: InvoiceActionResult[] = [];
-  for (const orderGid of orderGids) {
-    const rows = await loadInvoicesForOrder(shop, orderGid);
-    const current = pickCurrentInvoice(rows.filter((row) => !row.archivedAt));
-    if (!current) {
-      results.push({
-        orderGid,
-        invoiceId: null,
-        documentNumber: null,
-        ok: false,
-        action: "failed",
-        error: "Invoice not found.",
-      });
-      continue;
-    }
-    await prisma.$executeRaw`
-      UPDATE "OrderInvoiceStatus"
-      SET
-        "archivedAt" = CURRENT_TIMESTAMP,
-        "updatedAt" = CURRENT_TIMESTAMP
-      WHERE shop = ${shop}
-        AND id = ${current.id}
-    `;
-    if (current.documentNumber) {
-      await markReservationLifecycle(
-        shop,
-        "invoice",
-        current.documentNumber,
-        current.voidedAt ? "voided" : "archived",
-      );
-    }
-    results.push({
-      orderGid,
-      invoiceId: current.id,
-      documentNumber: current.documentNumber,
-      ok: true,
-      action: "archived",
-    });
+  invoice: InvoiceLifecycleRow,
+  options?: { confirmTestInvoice?: boolean },
+): Promise<InvoiceDeletionDecision> {
+  if (await invoiceHasAnyCreditNote(shop, invoice.id)) {
+    return { allowed: false, reason: CREDIT_NOTE_BLOCKS_INVOICE_DELETE };
   }
-  return results;
+  const voided =
+    Boolean(invoice.voidedAt) || (invoice.lifecycleStatus || "") === "voided";
+  if (voided) {
+    return { allowed: true, reason: "Voided invoice is eligible for permanent deletion." };
+  }
+  if (options?.confirmTestInvoice === true) {
+    return {
+      allowed: true,
+      reason: "Explicitly verified test invoice is eligible for permanent deletion.",
+    };
+  }
+  if (isActiveBillingInvoice(invoice) || (invoice.lifecycleStatus || "issued") === "credited") {
+    return { allowed: false, reason: ISSUED_INVOICE_DELETE_BLOCKED };
+  }
+  return { allowed: false, reason: TEST_INVOICE_CONFIRMATION_REQUIRED };
 }
 
-export async function restoreArchivedInvoices(
+export async function orderHasDeletedInvoiceHistory(
+  shop: string,
+  orderGid: string,
+): Promise<boolean> {
+  try {
+    const rows = await prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT id
+      FROM "DocumentNumberReservation"
+      WHERE shop = ${shop}
+        AND "documentType" = 'invoice'
+        AND "orderGid" = ${orderGid}
+        AND "lifecycleStatus" = 'deleted'
+      LIMIT 1
+    `;
+    return Boolean(rows[0]);
+  } catch {
+    return false;
+  }
+}
+
+async function deleteInvoiceRecord(
+  shop: string,
+  invoice: InvoiceLifecycleRow,
+): Promise<void> {
+  await withBoundedDatabaseRetry(() =>
+    prisma.$transaction(async (tx) => {
+      const lockRows = await tx.$queryRaw<Array<{ locked: boolean }>>`
+        SELECT pg_try_advisory_xact_lock(hashtext(${`billoxi-invoice:${shop}:${invoice.orderGid}`})) AS locked
+      `;
+      if (!lockRows[0]?.locked) {
+        throw new RetryableDatabaseError("advisory lock busy");
+      }
+
+      const current = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id
+        FROM "OrderInvoiceStatus"
+        WHERE shop = ${shop}
+          AND id = ${invoice.id}
+        LIMIT 1
+        FOR UPDATE
+      `;
+      if (!current[0]) return;
+
+      const credits = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id
+        FROM "OrderCreditNoteStatus"
+        WHERE shop = ${shop}
+          AND "invoiceId" = ${invoice.id}
+        LIMIT 1
+      `;
+      if (credits[0]) {
+        throw new Error(CREDIT_NOTE_BLOCKS_INVOICE_DELETE);
+      }
+
+      await tx.$executeRaw`
+        UPDATE "OrderInvoiceStatus"
+        SET
+          "replacesInvoiceId" = NULL,
+          "updatedAt" = CURRENT_TIMESTAMP
+        WHERE shop = ${shop}
+          AND "replacesInvoiceId" = ${invoice.id}
+      `;
+
+      await tx.$executeRaw`
+        DELETE FROM "OrderInvoiceStatus"
+        WHERE shop = ${shop}
+          AND id = ${invoice.id}
+      `;
+
+      if (invoice.documentNumber) {
+        await tx.$executeRaw`
+          UPDATE "DocumentNumberReservation"
+          SET "lifecycleStatus" = 'deleted'
+          WHERE shop = ${shop}
+            AND "documentType" = 'invoice'
+            AND "documentNumber" = ${invoice.documentNumber}
+        `;
+      }
+    }),
+  );
+}
+
+export async function deleteInvoicesByIds(
   shop: string,
   invoiceIds: string[],
+  options?: { confirmTestInvoice?: boolean },
 ): Promise<InvoiceActionResult[]> {
   const results: InvoiceActionResult[] = [];
   for (const invoiceId of invoiceIds) {
@@ -299,68 +388,70 @@ export async function restoreArchivedInvoices(
         documentNumber: null,
         ok: false,
         action: "failed",
-        error: "Archived invoice not found.",
+        error: "Invoice not found.",
       });
       continue;
     }
-    if (!invoice.archivedAt) {
+    const decision = await evaluateInvoiceDeletion(shop, invoice, options);
+    if (!decision.allowed) {
+      results.push({
+        orderGid: invoice.orderGid,
+        invoiceId: invoice.id,
+        documentNumber: invoice.documentNumber,
+        ok: false,
+        action: "failed",
+        error: decision.reason,
+      });
+      continue;
+    }
+    try {
+      await deleteInvoiceRecord(shop, invoice);
       results.push({
         orderGid: invoice.orderGid,
         invoiceId: invoice.id,
         documentNumber: invoice.documentNumber,
         ok: true,
-        action: "skipped",
+        action: "deleted",
+      });
+    } catch (error) {
+      results.push({
+        orderGid: invoice.orderGid,
+        invoiceId: invoice.id,
+        documentNumber: invoice.documentNumber,
+        ok: false,
+        action: "failed",
+        error: error instanceof Error ? error.message : "Invoice could not be deleted.",
+      });
+    }
+  }
+  return results;
+}
+
+export async function deleteInvoicesForOrders(
+  shop: string,
+  orderGids: string[],
+  options?: { confirmTestInvoice?: boolean },
+): Promise<InvoiceActionResult[]> {
+  const invoiceIds: string[] = [];
+  const missing: InvoiceActionResult[] = [];
+  for (const orderGid of orderGids) {
+    const rows = await loadInvoicesForOrder(shop, orderGid);
+    const current = pickCurrentInvoice(rows);
+    if (!current) {
+      missing.push({
+        orderGid,
+        invoiceId: null,
+        documentNumber: null,
+        ok: false,
+        action: "failed",
+        error: "Invoice not found.",
       });
       continue;
     }
-    if (isActiveBillingInvoice(invoice)) {
-      const siblings = await loadInvoicesForOrder(shop, invoice.orderGid);
-      const conflict = siblings.find(
-        (row) => row.id !== invoice.id && isActiveBillingInvoice(row),
-      );
-      if (conflict) {
-        results.push({
-          orderGid: invoice.orderGid,
-          invoiceId: invoice.id,
-          documentNumber: invoice.documentNumber,
-          ok: false,
-          action: "failed",
-          error:
-            "Cannot restore this invoice while another active invoice exists for the same sales order.",
-        });
-        continue;
-      }
-    }
-    await prisma.$executeRaw`
-      UPDATE "OrderInvoiceStatus"
-      SET
-        "archivedAt" = NULL,
-        "lifecycleStatus" = CASE
-          WHEN "voidedAt" IS NOT NULL THEN 'voided'
-          WHEN COALESCE("lifecycleStatus", 'issued') = 'credited' THEN 'credited'
-          ELSE COALESCE("lifecycleStatus", 'issued')
-        END,
-        "updatedAt" = CURRENT_TIMESTAMP
-      WHERE shop = ${shop}
-        AND id = ${invoice.id}
-    `;
-    if (invoice.documentNumber) {
-      await markReservationLifecycle(
-        shop,
-        "invoice",
-        invoice.documentNumber,
-        invoice.voidedAt ? "voided" : "issued",
-      );
-    }
-    results.push({
-      orderGid: invoice.orderGid,
-      invoiceId: invoice.id,
-      documentNumber: invoice.documentNumber,
-      ok: true,
-      action: "restored",
-    });
+    invoiceIds.push(current.id);
   }
-  return results;
+  const deleted = await deleteInvoicesByIds(shop, invoiceIds, options);
+  return [...missing, ...deleted];
 }
 
 export async function markInvoiceCredited(
@@ -377,22 +468,4 @@ export async function markInvoiceCredited(
       AND "voidedAt" IS NULL
       AND COALESCE("lifecycleStatus", 'issued') = 'issued'
   `;
-}
-
-export async function listArchivedInvoiceOrderGids(
-  shop: string,
-): Promise<string[]> {
-  try {
-    const rows = await prisma.$queryRaw<Array<{ orderGid: string }>>`
-      SELECT DISTINCT "orderGid"
-      FROM "OrderInvoiceStatus"
-      WHERE shop = ${shop}
-        AND "archivedAt" IS NOT NULL
-      ORDER BY "orderGid"
-    `;
-    return rows.map((row) => row.orderGid);
-  } catch (error) {
-    if (isMissingLifecycleColumnError(error)) return [];
-    throw error;
-  }
 }

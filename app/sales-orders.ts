@@ -27,7 +27,6 @@ export const INVOICE_LIST_VIEWS = [
   { id: "paid", label: "Paid", payment: "paid" },
   { id: "voided", label: "Voided", payment: "voided" },
   { id: "refunded", label: "Refunded", payment: "refunded" },
-  { id: "archived", label: "Archived", payment: "" },
 ] as const;
 
 /** Draft list tabs — Shopify DraftOrder status filters. */
@@ -38,8 +37,14 @@ export const DRAFT_LIST_VIEWS = [
   { id: "completed", label: "Completed", payment: "completed" },
 ] as const;
 
-/** Credit note list tabs — same payment filters as invoice list. */
-export const CREDIT_NOTE_LIST_VIEWS = INVOICE_LIST_VIEWS;
+/** Credit note list tabs — payment filters without an invoice archive view. */
+export const CREDIT_NOTE_LIST_VIEWS = [
+  { id: "all", label: "All", payment: "" },
+  { id: "unpaid", label: "Unpaid", payment: "unpaid" },
+  { id: "paid", label: "Paid", payment: "paid" },
+  { id: "voided", label: "Voided", payment: "voided" },
+  { id: "refunded", label: "Refunded", payment: "refunded" },
+] as const;
 
 /** Packing slip list tabs — fulfillment-focused. */
 export const PACKING_SLIP_LIST_VIEWS = [

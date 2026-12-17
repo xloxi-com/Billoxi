@@ -40,9 +40,12 @@ describe("invoice lifecycle and continuous numbering fixtures", () => {
     assert.equal(nextSafeInvoiceSequence(5, "000001", 6), 6);
   });
 
-  it("CASE F restore keeps the original number and the protected next number", () => {
+  it("CASE F delete keeps the original reservation and the protected next number", () => {
     assert.equal(formatNumberSeriesValue(invoiceSeries, 4), "INV-000004");
     assert.equal(nextSafeInvoiceSequence(5, "000001", 6), 6);
+    const lifecycle = readFileSync("app/invoice-lifecycle.server.ts", "utf8");
+    assert.match(lifecycle, /"lifecycleStatus" = 'deleted'/);
+    assert.doesNotMatch(lifecycle, /DELETE FROM "DocumentNumberReservation"/);
   });
 
   it("rejects lowering a sequence below the protected floor", () => {
@@ -81,13 +84,19 @@ describe("invoice lifecycle and continuous numbering fixtures", () => {
     assert.match(salesReset, /persistRecoveredDocumentFloor/);
   });
 
-  it("delete archives issued invoices instead of always failing", () => {
+  it("delete permanently removes eligible invoices and keeps issued invoices protected", () => {
     const status = readFileSync("app/order-invoice-status.server.ts", "utf8");
+    const lifecycle = readFileSync("app/invoice-lifecycle.server.ts", "utf8");
     const list = readFileSync("app/routes/app.sales-order._index.tsx", "utf8");
-    assert.match(status, /archiveInvoicesForOrders/);
-    assert.match(list, /Invoice archived/);
-    assert.match(list, /restore-invoice/);
-    assert.match(list, /Archive \/ Remove from List/);
+    const views = readFileSync("app/sales-orders.ts", "utf8");
+    assert.match(status, /deleteInvoicesForOrders/);
+    assert.match(lifecycle, /DELETE FROM "OrderInvoiceStatus"/);
+    assert.match(lifecycle, /ISSUED_INVOICE_DELETE_BLOCKED/);
+    assert.match(list, /Invoice deleted/);
+    assert.doesNotMatch(list, /restore-invoice/);
+    assert.doesNotMatch(list, /Archive \/ Remove from List/);
+    assert.doesNotMatch(views, /id: "archived"/);
+    assert.match(views, /id: "refunded"/);
   });
 
   it("replacement issuance is explicit and webhooks do not auto-reinvoice", () => {
@@ -98,7 +107,9 @@ describe("invoice lifecycle and continuous numbering fixtures", () => {
     assert.match(issuance, /resolveInvoiceLinkTarget/);
     assert.doesNotMatch(issuance, /pickCurrentInvoice/);
     assert.doesNotMatch(webhook, /allowReplacement:\s*true/);
+    assert.match(webhook, /automatic:\s*true/);
     assert.match(convert, /allowReplacement: true/);
+    assert.match(issuance, /orderHasDeletedInvoiceHistory/);
   });
 
   it("central engine is the numbering source for supported document types", () => {

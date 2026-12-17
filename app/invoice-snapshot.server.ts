@@ -69,7 +69,6 @@ export async function loadInvoiceFinancialSnapshots(
       WHERE shop = ${shop}
         AND "orderGid" IN (${Prisma.join(orderGids)})
         AND "financialSnapshot" IS NOT NULL
-        AND "archivedAt" IS NULL
       ORDER BY
         CASE
           WHEN "voidedAt" IS NULL

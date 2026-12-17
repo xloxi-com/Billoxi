@@ -62,8 +62,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       admin: adminClient,
       shop,
       orderGid,
+      automatic: true,
     });
     invalidateCurrentOrderViews(shop, orderGid);
+    if (!documentNumber) {
+      console.log(
+        `orders/paid: skipped deleted invoice recreation → ${orderGid}`,
+      );
+      return new Response();
+    }
     console.log(
       `orders/paid: auto-invoiced ${orderGid} → ${documentNumber || "(existing)"}`,
     );

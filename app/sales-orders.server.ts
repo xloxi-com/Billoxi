@@ -6,7 +6,6 @@ import {
 } from "./sales-order-number.server";
 import { syncSalesOrderNumbersForShop } from "./sales-order-number-sync.server";
 import {
-  getAllArchivedInvoicedMeta,
   getAllInvoicedMeta,
   getAllInvoicedOrderGids,
   getInvoicedMetaByOrderGids,
@@ -189,7 +188,7 @@ export type SalesOrdersPage = {
   availableViews: number[];
   paymentStatus: string;
   fulfillmentStatus: string;
-  invoiceLifecycle?: "active" | "archived";
+  invoiceLifecycle?: "active";
   sortSelected: SortSelected;
   invoicedFilter?: DocumentFlagFilter;
   packingSlipFilter?: DocumentFlagFilter;
@@ -1052,8 +1051,7 @@ export function parseSalesOrdersSearchParams(url: URL) {
     requestedSort in SORT_OPTIONS ? requestedSort : "date desc"
   ) as SortSelected;
   const bypassCache = url.searchParams.has("fresh");
-  const invoiceLifecycle: "archived" | "active" =
-    url.searchParams.get("lifecycle") === "archived" ? "archived" : "active";
+  const invoiceLifecycle: "active" = "active";
 
   return {
     after,
@@ -1375,25 +1373,14 @@ export async function loadSalesOrdersPage(
 
     if (orderGids.length > 0) {
       if (forceInvoiced) {
-        const archivedMetaPromise =
-          params.invoiceLifecycle === "archived"
-            ? getAllArchivedInvoicedMeta(shop)
-            : null;
-        const [soNumbers, invMeta, cnGids, cnMeta, archivedMeta] = await Promise.all([
+        const [soNumbers, invMeta, cnGids, cnMeta] = await Promise.all([
           getSalesOrderDocumentNumbersByOrderGids(shop, templateId, orderGids),
           getInvoicedMetaByOrderGids(shop, orderGids),
           getCreditNoteOrderGids(shop, orderGids),
           getCreditNoteMetaByOrderGids(shop, orderGids),
-          archivedMetaPromise ?? Promise.resolve(null),
         ]);
         documentNumbers = soNumbers;
-        invoicedMeta = archivedMeta
-          ? new Map(
-              [...archivedMeta.entries()].filter(([gid]) =>
-                orderGids.includes(gid),
-              ),
-            )
-          : invMeta;
+        invoicedMeta = invMeta;
         creditNoteGids = cnGids;
         creditNoteMeta = cnMeta;
       } else if (forceCreditNote) {
@@ -1653,7 +1640,7 @@ export async function loadSalesOrdersPage(
           useCurrentTotal,
         );
         row.invoiceId = meta?.id || "";
-        row.invoiceArchived = Boolean(meta?.archivedAt);
+        row.invoiceArchived = false;
         return row;
       }),
       pageInfo,
@@ -1958,10 +1945,7 @@ export async function loadSalesOrdersPage(
 
   // Invoice list: fetch by GID via nodes() — Shopify search `id: OR id:` drops rows.
   if (isInvoicedView) {
-    const metaForSortRaw =
-      params.invoiceLifecycle === "archived"
-        ? await getAllArchivedInvoicedMeta(shop)
-        : await getAllInvoicedMeta(shop);
+    const metaForSortRaw = await getAllInvoicedMeta(shop);
     const invoicedGids = [...metaForSortRaw.keys()];
     const metaForSort = new Map<
       string,

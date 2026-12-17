@@ -44,7 +44,7 @@ describe("historical invoice link identity", () => {
     assert.match(listExport, /params.set\("invoiceId", resolvedInvoiceId\)/);
   });
 
-  it("keeps archived and voided invoices addressable by invoiceId", () => {
+  it("keeps remaining and voided invoices addressable by invoiceId", () => {
     const lifecycle = readFileSync("app/invoice-lifecycle.server.ts", "utf8");
     const snapshot = readFileSync("app/invoice-snapshot.server.ts", "utf8");
     const issuance = readFileSync("app/invoice-issuance.server.ts", "utf8");

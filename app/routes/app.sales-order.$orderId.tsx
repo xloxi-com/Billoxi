@@ -29,6 +29,7 @@ import {
   InlineStack,
   Modal,
   RadioButton,
+  Checkbox,
   Icon,
   ResourceItem,
   ResourceList,
@@ -482,7 +483,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
           documentNumber: invoice.documentNumber,
           invoicedAt: invoice.invoicedAt.toISOString(),
           voided: Boolean(invoice.voidedAt),
-          archived: Boolean(invoice.archivedAt),
+          archived: false,
           lifecycleStatus: invoice.lifecycleStatus,
         })),
         documentMode,
@@ -670,6 +671,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
           admin,
           shop: session.shop,
           orderGid: order.id,
+          automatic: true,
         })
           .then(() => invalidateSalesOrdersCache(session.shop))
           .catch((error) => {
@@ -920,6 +922,7 @@ export async function action({
         admin,
         shop: session.shop,
         orderGid,
+        allowReplacement: true,
       });
     } catch (error) {
       const status =
@@ -1043,12 +1046,32 @@ export async function action({
   }
 
   if (intent === "delete-invoice") {
+    const requestedInvoiceId =
+      String(formData.get("invoiceId") || "").trim() ||
+      new URL(request.url).searchParams.get("invoiceId");
+    const confirmTestInvoice =
+      String(formData.get("confirmTestInvoice") || "") === "1";
     let deleted: number;
     try {
-      deleted = await unmarkOrdersInvoiced(session.shop, [orderGid]);
+      if (requestedInvoiceId) {
+        const { deleteInvoicesByIds } = await import("../invoice-lifecycle.server");
+        const results = await deleteInvoicesByIds(
+          session.shop,
+          [requestedInvoiceId],
+          { confirmTestInvoice },
+        );
+        deleted = results.filter((row) => row.ok).length;
+        if (deleted === 0) {
+          throw new Error(results[0]?.error || "Invoice could not be deleted.");
+        }
+      } else {
+        deleted = await unmarkOrdersInvoiced(session.shop, [orderGid], {
+          confirmTestInvoice,
+        });
+      }
     } catch (error) {
       const message =
-        error instanceof Error ? error.message : "Failed to archive invoice";
+        error instanceof Error ? error.message : "Failed to delete invoice";
       return Response.json({ ok: false, error: message }, { status: 400 });
     }
     // Lock install/auto paid-order backfill so deleted invoices stay gone.
@@ -1459,7 +1482,7 @@ function InvoiceLinkSelectionPage({
       documentNumber: string | null;
       invoicedAt: string;
       voided: boolean;
-      archived: boolean;
+      archived?: boolean;
       lifecycleStatus: string | null;
     }>;
     documentMode: string;
@@ -1490,7 +1513,7 @@ function InvoiceLinkSelectionPage({
                   );
                 }}
               >
-                {`${invoice.documentNumber || invoice.id}${invoice.voided ? " · Voided" : ""}${invoice.archived ? " · Archived" : ""}`}
+                {`${invoice.documentNumber || invoice.id}${invoice.voided ? " · Voided" : ""}`}
               </Button>
             ))}
           </BlockStack>
@@ -1585,6 +1608,7 @@ function SalesOrderDocumentPageInner() {
 
   const [invoiceEditOpen, setInvoiceEditOpen] = useState(false);
   const [deleteInvoiceOpen, setDeleteInvoiceOpen] = useState(false);
+  const [confirmTestInvoice, setConfirmTestInvoice] = useState(false);
   const [voidInvoiceOpen, setVoidInvoiceOpen] = useState(false);
   const [convertInvoiceOpen, setConvertInvoiceOpen] = useState(false);
   const [createCreditNoteOpen, setCreateCreditNoteOpen] = useState(false);
@@ -2675,16 +2699,25 @@ function SalesOrderDocumentPageInner() {
       return;
     }
     if (!isInvoice) return;
+    if (!invoiceVoided && !confirmTestInvoice && !data.hasCreditNote) return;
     setDeleteInvoiceOpen(false);
-    convertFetcher.submit({ intent: "delete-invoice" }, { method: "post" });
+    const payload: Record<string, string> = { intent: "delete-invoice" };
+    const selectedInvoiceId = searchParams.get("invoiceId");
+    if (selectedInvoiceId) payload.invoiceId = selectedInvoiceId;
+    if (confirmTestInvoice) payload.confirmTestInvoice = "1";
+    convertFetcher.submit(payload, { method: "post" });
   }, [
+    confirmTestInvoice,
     convertFetcher,
+    data.hasCreditNote,
+    invoiceVoided,
     isConverting,
     isCreditNote,
     isDraft,
     isInvoice,
     isPackingSlip,
     isReturn,
+    searchParams,
   ]);
 
   useEffect(() => {
@@ -3002,7 +3035,7 @@ function SalesOrderDocumentPageInner() {
           disabled={isConverting || undefined}
           onClick={() => setDeleteInvoiceOpen(true)}
         >
-          {isInvoice ? "Archive / Remove from List" : t("common.delete")}
+          {t("common.delete")}
         </s-button>
       ) : null}
 
@@ -3447,7 +3480,10 @@ function SalesOrderDocumentPageInner() {
         </Modal>
         <Modal
           open={deleteInvoiceOpen}
-          onClose={() => setDeleteInvoiceOpen(false)}
+          onClose={() => {
+            setDeleteInvoiceOpen(false);
+            setConfirmTestInvoice(false);
+          }}
           title={
             isCreditNote
               ? t("detail.deleteCreditNoteTitle")
@@ -3460,10 +3496,13 @@ function SalesOrderDocumentPageInner() {
                     : t("detail.deleteInvoiceTitle")
           }
           primaryAction={{
-            content: isInvoice
-              ? "Archive / Remove from List"
-              : t("common.delete"),
+            content: t("common.delete"),
             destructive: true,
+            disabled:
+              isInvoice &&
+              !invoiceVoided &&
+              !confirmTestInvoice &&
+              !data.hasCreditNote,
             onAction: handleDeleteInvoice,
             loading:
               isConverting &&
@@ -3474,12 +3513,14 @@ function SalesOrderDocumentPageInner() {
                   "delete-packing-slip" ||
                 convertFetcher.formData?.get("intent") === "delete-return" ||
                 convertFetcher.formData?.get("intent") === "delete-draft"),
-            disabled: false,
           }}
           secondaryActions={[
             {
               content: t("common.cancel"),
-              onAction: () => setDeleteInvoiceOpen(false),
+              onAction: () => {
+                setDeleteInvoiceOpen(false);
+                setConfirmTestInvoice(false);
+              },
             },
           ]}
         >
@@ -3499,6 +3540,13 @@ function SalesOrderDocumentPageInner() {
                           ? t("detail.deleteInvoiceVoided")
                           : t("detail.deleteInvoiceBody")}
             </Text>
+            {isInvoice && !invoiceVoided && !data.hasCreditNote ? (
+              <Checkbox
+                label="I confirm this is a test invoice and it may be permanently deleted."
+                checked={confirmTestInvoice}
+                onChange={setConfirmTestInvoice}
+              />
+            ) : null}
           </Modal.Section>
         </Modal>
         <Modal

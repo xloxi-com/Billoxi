@@ -15,6 +15,7 @@ import {
   getInvoicedMetaByOrderGids,
   loadInvoicesForOrder,
   markOrderInvoicedWithSnapshot,
+  orderHasDeletedInvoiceHistory,
 } from "./order-invoice-status.server";
 import {
   InvoiceLinkAmbiguousError,
@@ -69,6 +70,7 @@ export async function issueInvoiceFromCurrentSalesOrder(args: {
   orderGid: string;
   allowReplacement?: boolean;
   correctionReason?: string;
+  automatic?: boolean;
 }): Promise<string> {
   const key = issuanceKey(args.shop, args.orderGid);
   const existingFlight = issuanceInFlight.get(key);
@@ -87,6 +89,7 @@ async function issueInvoiceFromCurrentSalesOrderOnce(args: {
   orderGid: string;
   allowReplacement?: boolean;
   correctionReason?: string;
+  automatic?: boolean;
 }): Promise<string> {
   const shop = args.shop.trim();
   const orderGid = args.orderGid.trim();
@@ -99,6 +102,13 @@ async function issueInvoiceFromCurrentSalesOrderOnce(args: {
   }
 
   const history = await loadInvoicesForOrder(shop, orderGid);
+  if (
+    args.automatic === true &&
+    history.length === 0 &&
+    (await orderHasDeletedInvoiceHistory(shop, orderGid))
+  ) {
+    return "";
+  }
   const existingMeta = await getInvoicedMetaByOrderGids(shop, [orderGid]);
   const existing = existingMeta.get(orderGid);
   const existingSnapshot = await loadInvoiceFinancialSnapshot(
@@ -166,7 +176,7 @@ async function issueInvoiceFromCurrentSalesOrderOnce(args: {
     orderGid,
     snapshot,
     {
-      allowReplacement: wantsReplacement,
+      allowReplacement: args.allowReplacement === true,
       correctionReason:
         args.correctionReason ||
         (wantsReplacement ? replacement.reason : undefined),
