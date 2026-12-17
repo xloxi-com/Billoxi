@@ -203,15 +203,27 @@ export async function overlayInvoiceSnapshotListTotals<
   return orders.map((order) => {
     const snapshot = snapshots.get(order.id);
     if (!snapshot) return order;
-    const paid = String(order.paymentStatusKey || "").toUpperCase() === "PAID";
-    const invoiceBalance = paid ? "0.00" : snapshot.issueBalanceDue;
-    let formatter: Intl.NumberFormat;
+    const status = String(order.paymentStatusKey || "").toUpperCase();
+    const settled = status === "PAID" || status === "REFUNDED" || status === "VOIDED";
+    let formatter: Intl.NumberFormat | null = null;
     try {
       formatter = new Intl.NumberFormat("en-IN", {
         style: "currency",
         currency: snapshot.currencyCode,
       });
     } catch {
+      formatter = null;
+    }
+    const snapshotTotal = formatter
+      ? formatter.format(Number(snapshot.total))
+      : snapshot.total;
+    const liveTotalMatches = order.total === snapshotTotal;
+    const invoiceBalance = settled
+      ? "0.00"
+      : liveTotalMatches && order.balanceDue
+        ? order.balanceDue
+        : snapshot.issueBalanceDue;
+    if (!formatter) {
       return {
         ...order,
         total: snapshot.total,
@@ -220,9 +232,14 @@ export async function overlayInvoiceSnapshotListTotals<
     }
     return {
       ...order,
-      total: formatter.format(Number(snapshot.total)),
+      total: snapshotTotal,
       ...(order.balanceDue != null
-        ? { balanceDue: formatter.format(Number(invoiceBalance)) }
+        ? {
+            balanceDue:
+              invoiceBalance === order.balanceDue && liveTotalMatches
+                ? order.balanceDue
+                : formatter.format(Number(invoiceBalance)),
+          }
         : {}),
     };
   });

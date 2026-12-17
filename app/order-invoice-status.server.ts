@@ -6,7 +6,6 @@ import {
   formatNumberSeriesValue,
   normalizeNumberSeriesEntry,
   parseNumberSeriesDigits,
-  parseNumberSeriesSequence,
   resolveNumberSeriesNextSequence,
   widenStartingNumberPad,
   type NumberSeriesEntry,
@@ -18,6 +17,10 @@ import {
   saveNumberSeriesForShop,
 } from "./shop-settings.server";
 import { unmarkOrdersDraft } from "./order-invoice-draft-status.server";
+import {
+  persistInvoiceNumberHighWater,
+  recoverInvoiceNumberHistory,
+} from "./invoice-number-high-water.server";
 
 type OrderGidRow = { orderGid: string };
 type OrderInvoiceAtRow = { orderGid: string; invoicedAt: Date };
@@ -82,38 +85,14 @@ async function getLastInvoiceSequence(
   shop: string,
   series?: NumberSeriesEntry,
 ): Promise<number | null> {
-  const entry = series ? invoiceSeriesEntry(series) : null;
-  // Prefer indexed MAX(sequence) instead of loading every invoice row.
-  const maxRows = await prisma.$queryRaw<Array<{ maxSeq: number | null }>>`
-    SELECT MAX(sequence) AS "maxSeq"
-    FROM "OrderInvoiceStatus"
-    WHERE shop = ${shop}
-  `;
-  let max =
-    typeof maxRows[0]?.maxSeq === "number" && Number.isFinite(maxRows[0].maxSeq)
-      ? maxRows[0].maxSeq
-      : null;
-
-  // Legacy / manual rows may lack sequence — parse only those document numbers.
-  if (entry) {
-    const orphanRows = await prisma.$queryRaw<
-      Array<{ documentNumber: string | null }>
-    >`
-      SELECT "documentNumber"
-      FROM "OrderInvoiceStatus"
-      WHERE shop = ${shop}
-        AND sequence IS NULL
-        AND "documentNumber" IS NOT NULL
-    `;
-    for (const row of orphanRows) {
-      if (!row.documentNumber) continue;
-      const parsed = parseNumberSeriesSequence(row.documentNumber, entry);
-      if (parsed != null) {
-        max = max == null ? parsed : Math.max(max, parsed);
-      }
-    }
+  const entry = invoiceSeriesEntry(
+    series ?? (await loadNumberSeriesEntryForShop(shop, "invoice")),
+  );
+  const recovered = await recoverInvoiceNumberHistory(shop, entry);
+  if (recovered.lastAllocatedSequence != null) {
+    await persistInvoiceNumberHighWater(shop, recovered.lastAllocatedSequence);
   }
-  return max;
+  return recovered.lastAllocatedSequence;
 }
 
 /** Public: last allocated invoice sequence for Settings next-number preview. */
@@ -395,6 +374,7 @@ export async function ensureInvoiceDocumentNumbers(
       }
     }
     await raiseNumberSeriesNextSequence(shop, "invoice", nextSequence);
+    await persistInvoiceNumberHighWater(shop, nextSequence - 1);
   }
 
   return numbers;
@@ -424,6 +404,7 @@ async function assignInvoiceNumberToOrder(
       `;
       if (Number(updated) > 0) {
         await raiseNumberSeriesNextSequence(shop, "invoice", sequence + 1);
+        await persistInvoiceNumberHighWater(shop, sequence);
         return documentNumber;
       }
 
@@ -520,6 +501,7 @@ export async function markOrderInvoiced(shop: string, orderGid: string) {
     allocatedNumber;
 
   await raiseNumberSeriesNextSequence(shop, "invoice", sequence + 1);
+  await persistInvoiceNumberHighWater(shop, sequence);
 
   // Issued invoice replaces any draft for this order.
   void unmarkOrdersDraft(shop, [orderGid]).catch(() => {});
@@ -640,6 +622,31 @@ export async function markOrderInvoicedWithSnapshot(
           `;
         }
 
+        const highWaterReady = await tx.$queryRaw<Array<{ ready: boolean }>>`
+          SELECT to_regclass('public."InvoiceNumberHighWater"') IS NOT NULL AS ready
+        `;
+        if (highWaterReady[0]?.ready) {
+          await tx.$executeRaw`
+            INSERT INTO "InvoiceNumberHighWater" (
+              id, shop, "lastAllocatedSequence", "createdAt", "updatedAt"
+            )
+            VALUES (
+              ${randomUUID()},
+              ${shop},
+              ${allocated.sequence},
+              CURRENT_TIMESTAMP,
+              CURRENT_TIMESTAMP
+            )
+            ON CONFLICT (shop) DO UPDATE
+            SET
+              "lastAllocatedSequence" = GREATEST(
+                "InvoiceNumberHighWater"."lastAllocatedSequence",
+                EXCLUDED."lastAllocatedSequence"
+              ),
+              "updatedAt" = CURRENT_TIMESTAMP
+          `;
+        }
+
         return {
           documentNumber: allocated.documentNumber,
           sequence: allocated.sequence,
@@ -649,6 +656,7 @@ export async function markOrderInvoicedWithSnapshot(
 
       if (issued.created && issued.sequence != null) {
         await raiseNumberSeriesNextSequence(shop, "invoice", issued.sequence + 1);
+        await persistInvoiceNumberHighWater(shop, issued.sequence);
       }
       void unmarkOrdersDraft(shop, [orderGid]).catch(() => {});
       return issued.documentNumber;
@@ -661,13 +669,12 @@ export async function markOrderInvoicedWithSnapshot(
   throw new Error("Invoice number could not be allocated.");
 }
 
+const ISSUED_INVOICE_DELETE_BLOCKED =
+  "Issued invoices cannot be deleted. Void the invoice to keep its number, financial snapshot, and audit history.";
+
 /** Clear invoiced flags (e.g. after fixing false positives from sales-order print). */
 export async function clearAllOrderInvoiceStatuses() {
-  if (hasInvoiceDelegate()) {
-    await prisma.orderInvoiceStatus.deleteMany({});
-    return;
-  }
-  await prisma.$executeRaw`DELETE FROM "OrderInvoiceStatus"`;
+  throw new Error(ISSUED_INVOICE_DELETE_BLOCKED);
 }
 
 /** Remove invoice records for the given orders (Shopify order is kept). */
@@ -680,19 +687,7 @@ export async function unmarkOrdersInvoiced(shop: string, orderGids: string[]) {
     throw new Error("Voided invoices cannot be deleted.");
   }
 
-  if (hasInvoiceDelegate()) {
-    const result = await prisma.orderInvoiceStatus.deleteMany({
-      where: { shop, orderGid: { in: gids } },
-    });
-    return result.count;
-  }
-
-  await prisma.$executeRaw`
-    DELETE FROM "OrderInvoiceStatus"
-    WHERE shop = ${shop}
-      AND "orderGid" IN (${Prisma.join(gids)})
-  `;
-  return gids.length;
+  throw new Error(ISSUED_INVOICE_DELETE_BLOCKED);
 }
 
 /** Soft-void invoices (keeps history; Voided badge; cannot be deleted). */

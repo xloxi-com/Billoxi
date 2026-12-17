@@ -27,6 +27,7 @@ import {
 } from "./invoice-financial-snapshot";
 import { invoiceSnapshotStoreReady } from "./invoice-snapshot.server";
 import type { InvoiceFinancialSnapshot } from "./invoice-financial-snapshot";
+import { persistInvoiceNumberHighWater } from "./invoice-number-high-water.server";
 
 const syncInFlight = new Map<string, Promise<void>>();
 const syncedShops = new Set<string>();
@@ -208,24 +209,6 @@ export async function ensureInvoiceOrderNumbersSynced(
   await markInvoiceOrderNumbersSynced(shop);
 }
 
-async function clearInvoiceOrderNumbersSynced(shop: string): Promise<void> {
-  syncedShops.delete(shop);
-  try {
-    await prisma.$executeRaw`
-      UPDATE "ShopSettings"
-      SET "invoiceOrderNumbersSyncedAt" = NULL,
-          "updatedAt" = CURRENT_TIMESTAMP
-      WHERE shop = ${shop}
-    `;
-  } catch (error) {
-    console.error(
-      "[invoice-order-sync] Failed to clear numbers synced flag",
-      shop,
-      error,
-    );
-  }
-}
-
 /** Clear INV- numbers for every invoice row (keeps notes/terms). */
 async function clearAllInvoiceDocumentNumbers(shop: string): Promise<number> {
   const result = await prisma.$executeRaw`
@@ -236,15 +219,6 @@ async function clearAllInvoiceDocumentNumbers(shop: string): Promise<number> {
       "updatedAt" = CURRENT_TIMESTAMP
     WHERE shop = ${shop}
       AND ("documentNumber" IS NOT NULL OR sequence IS NOT NULL)
-  `;
-  return Number(result);
-}
-
-/** Delete every Billoxi invoice for this shop (Invoice list becomes empty). */
-async function deleteAllInvoicesForShop(shop: string): Promise<number> {
-  const result = await prisma.$executeRaw`
-    DELETE FROM "OrderInvoiceStatus"
-    WHERE shop = ${shop}
   `;
   return Number(result);
 }
@@ -541,7 +515,8 @@ export async function syncInvoiceOrderNumbersForShop(
     const snapshotReady = await invoiceSnapshotStoreReady();
     await clearAllInvoiceDocumentNumbers(shop);
 
-    let sequence = resolveNumberSeriesNextSequence(series, null);
+    const lastAllocated = await getLastInvoiceAllocatedSequence(shop);
+    let sequence = resolveNumberSeriesNextSequence(series, lastAllocated);
     const digitWidth = Math.max(
       series.startingNumber.replace(/\D/g, "").length,
       String(sequence + Math.max(0, orderGids.length - 1)).length,
@@ -605,6 +580,9 @@ export async function syncInvoiceOrderNumbersForShop(
       invoice: clearedInvoice,
     });
 
+    if (lastSequence != null) {
+      await persistInvoiceNumberHighWater(shop, lastSequence);
+    }
     await markInvoiceOrderNumbersSynced(shop);
     invalidateSalesOrdersCache(shop);
     const invoiceOrderSync = await getInvoiceOrderNumbersSyncStatus(shop);
@@ -660,24 +638,12 @@ export async function resetInvoiceOrderNumbersSync(shop: string): Promise<
     };
   }
 
-  const numberSeries = await loadNumberSeriesForShop(shop);
-  const reverted = await deleteAllInvoicesForShop(shop);
-
-  const clearedInvoice = { ...numberSeries.invoice };
-  delete (clearedInvoice as { nextSequence?: number }).nextSequence;
-  const savedSeries = await saveNumberSeriesForShop(shop, {
-    ...numberSeries,
-    invoice: clearedInvoice,
-  });
-
-  await clearInvoiceOrderNumbersSynced(shop);
-  invalidateSalesOrdersCache(shop);
-
   return {
-    ok: true,
-    reverted,
-    lastAllocatedSequence: null,
-    invoiceOrderSync: await getInvoiceOrderNumbersSyncStatus(shop),
-    numberSeries: savedSeries,
+    ok: false,
+    error:
+      "Issued invoices cannot be reset or deleted. Invoice numbers and financial snapshots stay on record.",
+    postSyncCount: status.postSyncCount,
+    blockedCount: status.blockedCount,
+    invoiceOrderSync: status,
   };
 }

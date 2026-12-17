@@ -132,6 +132,15 @@ model OrderInvoiceStatus {
   @@index([shop])
 }
 
+/// Durable invoice sequence high-water mark. Survives invoice deletion/void.
+model InvoiceNumberHighWater {
+  id                    String   @id @default(cuid())
+  shop                  String   @unique
+  lastAllocatedSequence Int
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+}
+
 /** Draft invoices — separate from issued OrderInvoiceStatus. */
 model OrderInvoiceDraftStatus {
   id             String   @id @default(cuid())

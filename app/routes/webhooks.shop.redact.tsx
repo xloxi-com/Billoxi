@@ -29,6 +29,13 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   ]);
   try {
     await db.$executeRaw`
+      DELETE FROM "InvoiceNumberHighWater" WHERE shop = ${shop}
+    `;
+  } catch {
+    // Table may not exist yet on older installs.
+  }
+  try {
+    await db.$executeRaw`
       DELETE FROM "OrderCreditNoteStatus" WHERE shop = ${shop}
     `;
   } catch {

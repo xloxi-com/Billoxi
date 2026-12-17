@@ -6,7 +6,7 @@
  * Payment status may still overlay from the live order.
  */
 
-import { subtractMoney } from "./money";
+import { moneyEquals, moneyGreaterThan, subtractMoney } from "./money";
 import type { SalesOrderDocumentData } from "./sales-order-document";
 
 export const INVOICE_SNAPSHOT_VERSION = 1;
@@ -136,21 +136,76 @@ export function invoiceSnapshotBelongsTo(
   return snapshot.shop === shop && snapshot.orderGid === orderGid;
 }
 
+function invoiceOutstandingFromPaid(
+  snapshot: InvoiceFinancialSnapshot,
+  paidAmount: string,
+): string {
+  const computedBalance =
+    subtractMoney(snapshot.total, paidAmount || "0", snapshot.currencyCode) ??
+    snapshot.issueBalanceDue;
+  return computedBalance.startsWith("-") ? "0.00" : computedBalance;
+}
+
 export function applyInvoiceFinancialSnapshot(
   live: SalesOrderDocumentData | null,
   snapshot: InvoiceFinancialSnapshot,
 ): SalesOrderDocumentData {
   const base = live ? { ...live } : snapshotDocumentFallback(snapshot);
-  // Payment fields may follow the live order. Invoice outstanding is always
-  // derived from the issued snapshot total, never from the live order balance.
-  const paidAmount = live?.paidAmount ?? snapshot.issuePaidAmount;
-  const refundedAmount = live?.refundedAmount ?? snapshot.issueRefundedAmount;
-  const financialStatus =
-    live?.financialStatus ?? snapshot.issueFinancialStatus;
-  const computedBalance =
-    subtractMoney(snapshot.total, paidAmount || "0", snapshot.currencyCode) ??
-    snapshot.issueBalanceDue;
-  const balanceDue = computedBalance.startsWith("-") ? "0.00" : computedBalance;
+  const currencyMatches =
+    !live || live.currencyCode === snapshot.currencyCode;
+  const orderTotalMatches =
+    Boolean(live) &&
+    currencyMatches &&
+    moneyEquals(live!.total, snapshot.total, snapshot.currencyCode);
+  const receivedCoversInvoice =
+    Boolean(live) &&
+    currencyMatches &&
+    (moneyEquals(live!.paidAmount, snapshot.total, snapshot.currencyCode) ||
+      moneyGreaterThan(live!.paidAmount, snapshot.total, snapshot.currencyCode));
+
+  let paidAmount = snapshot.issuePaidAmount;
+  let refundedAmount = snapshot.issueRefundedAmount;
+  let financialStatus = snapshot.issueFinancialStatus;
+  let balanceDue = snapshot.issueBalanceDue;
+  let syncLimitation: string | undefined;
+
+  if (!live) {
+    // Keep issuance payment fields when the live order cannot be loaded.
+  } else if (!currencyMatches) {
+    syncLimitation =
+      "Shopify currency changed after invoice issuance. Invoice outstanding is held at issuance because later payments cannot be reliably attributed to this invoice.";
+  } else if (orderTotalMatches) {
+    paidAmount = live.paidAmount;
+    refundedAmount = live.refundedAmount;
+    financialStatus = live.financialStatus ?? snapshot.issueFinancialStatus;
+    balanceDue = invoiceOutstandingFromPaid(snapshot, paidAmount);
+  } else if (receivedCoversInvoice) {
+    paidAmount = live.paidAmount;
+    refundedAmount = live.refundedAmount;
+    financialStatus = live.financialStatus ?? snapshot.issueFinancialStatus;
+    balanceDue = "0.00";
+    syncLimitation =
+      "Shopify order totals changed after invoice issuance. Received payments cover the original invoice total, so outstanding is zero. The invoice total itself is unchanged.";
+  } else {
+    const refundsIncreased =
+      moneyGreaterThan(
+        live.refundedAmount || "0",
+        snapshot.issueRefundedAmount || "0",
+        snapshot.currencyCode,
+      ) ||
+      ["REFUNDED", "PARTIALLY_REFUNDED"].includes(
+        String(live.financialStatus || "").toUpperCase(),
+      );
+    if (refundsIncreased) {
+      paidAmount = live.paidAmount;
+      refundedAmount = live.refundedAmount;
+      financialStatus = live.financialStatus ?? snapshot.issueFinancialStatus;
+      balanceDue = invoiceOutstandingFromPaid(snapshot, paidAmount);
+    } else {
+      syncLimitation =
+        "Shopify order totals changed after invoice issuance. Later payments cannot be reliably attributed to this invoice, so outstanding is held at the last attributable invoice balance.";
+    }
+  }
 
   return {
     ...base,
@@ -176,7 +231,7 @@ export function applyInvoiceFinancialSnapshot(
     balanceDue,
     reconciliationFailed: false,
     syncWarning: undefined,
-    syncLimitation: undefined,
+    syncLimitation,
   };
 }
 
