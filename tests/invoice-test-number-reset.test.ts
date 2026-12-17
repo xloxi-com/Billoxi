@@ -18,8 +18,13 @@ describe("invoice test numbering reset UI and guards", () => {
     assert.match(reset, /shopifyTestOrder === true/);
     assert.match(reset, /unknown historical test status/);
     assert.match(reset, /recoverInvoiceTestEvidenceFromShopify/);
+    assert.match(reset, /openInvoiceTestNumberingScope/);
+    assert.match(reset, /canOpenTestScope/);
     assert.match(reset, /development store/i);
     assert.match(settings, /recover-invoice-test-evidence/);
+    assert.match(settings, /canOpenTestScope/);
+    assert.match(settings, /openInvoiceTestNumberingScope/);
+    assert.match(en, /opens an empty INV- test numbering scope/i);
     assert.doesNotMatch(reset, /spoofedTestConfirmation === true/);
   });
 });

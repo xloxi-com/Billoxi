@@ -29,6 +29,15 @@ type QueryClient = Pick<
 
 export type InvoiceTestResetEligibility = {
   eligible: boolean;
+  /**
+   * True when live invoices are gone but generation-1 history is protected,
+   * unknown, or genuine — so the merchant may seal that history and open an
+   * empty INV- test numbering scope without classifying those rows as tests.
+   */
+  canOpenTestScope: boolean;
+  /** True after a sealed live-history generation (generation > 1). */
+  testScopeActive: boolean;
+  generation: number;
   reason: string;
   documentType: "invoice";
   prefix: string;
@@ -75,7 +84,12 @@ function suggestedIsolatedPrefix(prefix: string): string {
 
 function developmentStoreAlternative(prefix: string): string {
   const livePrefix = prefix || "INV-";
-  return `Use a separate Shopify development store with Billoxi installed and Invoice prefix ${livePrefix} starting at 000001. Do not reset protected production history on this shop. A temporary unused prefix such as ${suggestedIsolatedPrefix(livePrefix)} also keeps this shop's ${livePrefix} series protected.`;
+  return `Open an isolated ${livePrefix} test numbering scope on this shop (seals live/unknown history without marking it as test data), or use a separate Shopify development store. A temporary unused prefix such as ${suggestedIsolatedPrefix(livePrefix)} also keeps this shop's ${livePrefix} series protected.`;
+}
+
+function testScopeAlternative(prefix: string): string {
+  const livePrefix = prefix || "INV-";
+  return `Live ${livePrefix} history stays sealed and unchanged. Confirm Reset Test Numbering to open an empty ${livePrefix} test numbering scope starting at ${livePrefix}000001. This does not classify historical invoices as test data.`;
 }
 
 type AdminGraphql = {
@@ -195,13 +209,15 @@ export async function evaluateInvoiceTestReset(
       ? null
       : formatNumberSeriesValue(series, peek.lastAllocatedSequence);
   const suggestedPrefix = suggestedIsolatedPrefix(series.prefix);
-  const blocked = (
-    reason: string,
-    alternative: string | null = developmentStoreAlternative(series.prefix),
-  ): InvoiceTestResetEligibility => ({
-    eligible: false,
-    reason,
-    documentType: "invoice",
+  const seriesState = await readDocumentNumberSeriesState(
+    shop,
+    "invoice",
+    seriesKey,
+    db,
+  );
+  const testScopeActive = seriesState.generation > 1;
+  const baseFields = {
+    documentType: "invoice" as const,
     prefix: series.prefix,
     startingNumber: series.startingNumber,
     currentNextNumber: peek.documentNumber,
@@ -209,13 +225,30 @@ export async function evaluateInvoiceTestReset(
     numberAfterReset,
     lastAllocatedNumber,
     suggestedPrefix,
-    alternative,
+    generation: seriesState.generation,
+    testScopeActive,
+  };
+  const blocked = (
+    reason: string,
+    options?: {
+      alternative?: string | null;
+      canOpenTestScope?: boolean;
+    },
+  ): InvoiceTestResetEligibility => ({
+    eligible: false,
+    canOpenTestScope: options?.canOpenTestScope === true,
+    reason,
+    alternative:
+      options?.alternative === undefined
+        ? developmentStoreAlternative(series.prefix)
+        : options.alternative,
+    ...baseFields,
   });
 
   if (liveCount > 0) {
     return blocked(
       `Reset is blocked because ${liveCount} live invoice${liveCount === 1 ? "" : "s"} still exist.`,
-      null,
+      { alternative: null, canOpenTestScope: false },
     );
   }
 
@@ -227,6 +260,7 @@ export async function evaluateInvoiceTestReset(
   if ((creditNotes[0]?.n ?? 0) > 0) {
     return blocked(
       "Reset is blocked because credit-note financial history still exists for this shop.",
+      { canOpenTestScope: false },
     );
   }
 
@@ -263,15 +297,14 @@ export async function evaluateInvoiceTestReset(
     `;
   }
 
-  const seriesState = await readDocumentNumberSeriesState(
-    shop,
-    "invoice",
-    seriesKey,
-    db,
-  );
   const currentGenerationReservations = reservations.filter(
     (row) => (row.generation ?? 1) === seriesState.generation,
   );
+  const hasSealableLiveHistory =
+    !testScopeActive &&
+    (seriesState.lastAllocatedSequence != null ||
+      reservations.length > 0 ||
+      currentGenerationReservations.length > 0);
 
   const verifiedTestOrderGids = new Set<string>();
   const genuineOrderGids = new Set<string>();
@@ -289,6 +322,12 @@ export async function evaluateInvoiceTestReset(
     if (row.protectedFinancialHistory === true) {
       return blocked(
         `Reset is blocked because ${row.documentNumber} has protected payment or refund history.`,
+        {
+          canOpenTestScope: hasSealableLiveHistory,
+          alternative: hasSealableLiveHistory
+            ? testScopeAlternative(series.prefix)
+            : developmentStoreAlternative(series.prefix),
+        },
       );
     }
     if (row.shopifyTestOrder === true) {
@@ -300,10 +339,22 @@ export async function evaluateInvoiceTestReset(
     if (row.shopifyTestOrder === false) {
       return blocked(
         `Reset is blocked because ${row.documentNumber} is a genuine issued invoice.`,
+        {
+          canOpenTestScope: hasSealableLiveHistory,
+          alternative: hasSealableLiveHistory
+            ? testScopeAlternative(series.prefix)
+            : developmentStoreAlternative(series.prefix),
+        },
       );
     }
     return blocked(
-      `Reset is blocked because ${row.documentNumber} has unknown historical test status. Recover evidence from Shopify Admin, or use an isolated development store with ${series.prefix || "INV-"}000001.`,
+      `Reset is blocked because ${row.documentNumber} has unknown historical test status. Recover evidence from Shopify Admin, or open an isolated ${series.prefix || "INV-"} test numbering scope on this shop.`,
+      {
+        canOpenTestScope: hasSealableLiveHistory,
+        alternative: hasSealableLiveHistory
+          ? testScopeAlternative(series.prefix)
+          : developmentStoreAlternative(series.prefix),
+      },
     );
   }
 
@@ -336,6 +387,13 @@ export async function evaluateInvoiceTestReset(
     if (orderGid && genuineOrderGids.has(orderGid)) {
       return blocked(
         `Reset is blocked because historical invoice ${documentNumber} belongs to a genuine Shopify order.`,
+        {
+          canOpenTestScope: hasSealableLiveHistory || !testScopeActive,
+          alternative:
+            hasSealableLiveHistory || !testScopeActive
+              ? testScopeAlternative(series.prefix)
+              : developmentStoreAlternative(series.prefix),
+        },
       );
     }
     if (orderGid && verifiedTestOrderGids.has(orderGid)) {
@@ -367,7 +425,14 @@ export async function evaluateInvoiceTestReset(
       }
     }
     return blocked(
-      `Reset is blocked because historical invoice ${documentNumber} has unknown test status. Recover evidence from Shopify Admin, or use an isolated development store with ${series.prefix || "INV-"}000001.`,
+      `Reset is blocked because historical invoice ${documentNumber} has unknown test status. Recover evidence from Shopify Admin, or open an isolated ${series.prefix || "INV-"} test numbering scope on this shop.`,
+      {
+        canOpenTestScope: hasSealableLiveHistory || !testScopeActive,
+        alternative:
+          hasSealableLiveHistory || !testScopeActive
+            ? testScopeAlternative(series.prefix)
+            : developmentStoreAlternative(series.prefix),
+      },
     );
   }
 
@@ -378,6 +443,10 @@ export async function evaluateInvoiceTestReset(
   ) {
     return blocked(
       "Reset is blocked because permanent invoice numbering history exists without verified test evidence.",
+      {
+        canOpenTestScope: true,
+        alternative: testScopeAlternative(series.prefix),
+      },
     );
   }
 
@@ -388,31 +457,22 @@ export async function evaluateInvoiceTestReset(
   ) {
     return {
       eligible: true,
-      reason: "This invoice series has no protected numbering history.",
-      documentType: "invoice",
-      prefix: series.prefix,
-      startingNumber: series.startingNumber,
-      currentNextNumber: peek.documentNumber,
-      numberAfterReset,
-      currentDocumentCount: liveCount,
-      lastAllocatedNumber,
-      suggestedPrefix,
+      canOpenTestScope: false,
+      reason: testScopeActive
+        ? "The isolated INV- test numbering scope is empty and eligible for reset."
+        : "This invoice series has no protected numbering history.",
       alternative: null,
+      ...baseFields,
     };
   }
 
   return {
     eligible: true,
-    reason: "Every historical invoice in this series is a verified test or unissued document.",
-    documentType: "invoice",
-    prefix: series.prefix,
-    startingNumber: series.startingNumber,
-    currentNextNumber: peek.documentNumber,
-    numberAfterReset,
-    currentDocumentCount: liveCount,
-    lastAllocatedNumber,
-    suggestedPrefix,
+    canOpenTestScope: false,
+    reason:
+      "Every historical invoice in this series is a verified test or unissued document.",
     alternative: null,
+    ...baseFields,
   };
 }
 
@@ -634,6 +694,159 @@ export async function applyTrustedSnapshotEvidenceToReservations(
   return updated;
 }
 
+async function advanceInvoiceNumberingGeneration(
+  shop: string,
+  tx: QueryClient,
+  series: NumberSeriesEntry,
+  seriesKey: string,
+  state: {
+    generation: number;
+    lastAllocatedSequence: number | null;
+  },
+): Promise<{ nextGeneration: number; nextDocumentNumber: string }> {
+  const start = startingSequence(series);
+  const nextGeneration = state.generation + 1;
+  const nextDocumentNumber = formatNumberSeriesValue(series, start);
+
+  await tx.$executeRaw`
+    INSERT INTO "DocumentNumberHighWater" (
+      id, shop, "documentType", "seriesKey", "lastAllocatedSequence",
+      generation, "activeLastAllocatedSequence", "createdAt", "updatedAt"
+    )
+    VALUES (
+      ${randomUUID()},
+      ${shop},
+      'invoice',
+      ${seriesKey},
+      ${state.lastAllocatedSequence ?? 0},
+      ${nextGeneration},
+      NULL,
+      CURRENT_TIMESTAMP,
+      CURRENT_TIMESTAMP
+    )
+    ON CONFLICT ("shop", "documentType", "seriesKey") DO UPDATE
+    SET
+      generation = ${nextGeneration},
+      "activeLastAllocatedSequence" = NULL,
+      "updatedAt" = CURRENT_TIMESTAMP
+  `;
+
+  await tx.$executeRaw`
+    INSERT INTO "DocumentNumberResetEvent" (
+      id, shop, "documentType", "seriesKey", generation, "previousGeneration",
+      "previousLastAllocatedSequence", "startingNumber", "nextDocumentNumber",
+      "createdAt"
+    )
+    VALUES (
+      ${randomUUID()},
+      ${shop},
+      'invoice',
+      ${seriesKey},
+      ${nextGeneration},
+      ${state.generation},
+      ${state.lastAllocatedSequence},
+      ${series.startingNumber},
+      ${nextDocumentNumber},
+      CURRENT_TIMESTAMP
+    )
+  `;
+
+  const settingsRows = await tx.$queryRaw<Array<{ numberSeries: unknown }>>`
+    SELECT "numberSeries"
+    FROM "ShopSettings"
+    WHERE shop = ${shop}
+    LIMIT 1
+  `;
+  const current = await loadNumberSeriesForShop(shop);
+  const nextSeries = {
+    ...current,
+    invoice: {
+      ...current.invoice,
+      nextSequence: start,
+    },
+  };
+  if (settingsRows[0]) {
+    await tx.$executeRaw`
+      UPDATE "ShopSettings"
+      SET "numberSeries" = ${JSON.stringify(nextSeries)}::jsonb,
+          "updatedAt" = CURRENT_TIMESTAMP
+      WHERE shop = ${shop}
+    `;
+  }
+
+  return { nextGeneration, nextDocumentNumber };
+}
+
+/**
+ * Seal generation-1 live/unknown/protected INV- history and open an empty
+ * isolated test numbering scope (same prefix). Does not classify historical
+ * invoices as test data and does not delete financial history.
+ */
+export async function openInvoiceTestNumberingScope(
+  shop: string,
+  options?: { confirmed?: boolean },
+): Promise<InvoiceTestResetEligibility> {
+  if (options?.confirmed !== true) {
+    const eligibility = await evaluateInvoiceTestReset(shop);
+    return {
+      ...eligibility,
+      eligible: false,
+      canOpenTestScope: false,
+      reason:
+        "Opening an INV- test numbering scope requires explicit confirmation.",
+    };
+  }
+
+  const series = (await loadNumberSeriesForShop(shop)).invoice;
+  const seriesKey = seriesKeyFromEntry(series);
+  const start = startingSequence(series);
+
+  await withBoundedDatabaseRetry(() =>
+    prisma.$transaction(async (tx) => {
+      await acquireDocumentNumberLock(tx, shop, "invoice", seriesKey);
+      const eligibility = await evaluateInvoiceTestReset(shop, tx);
+      if (!eligibility.canOpenTestScope) {
+        throw new Error(
+          eligibility.eligible
+            ? "Use Reset Test Numbering for the current eligible test scope."
+            : eligibility.reason,
+        );
+      }
+
+      const state = await readDocumentNumberSeriesState(
+        shop,
+        "invoice",
+        seriesKey,
+        tx,
+      );
+      if (state.generation > 1) {
+        throw new Error(
+          "An INV- test numbering scope is already active on this shop.",
+        );
+      }
+
+      await advanceInvoiceNumberingGeneration(
+        shop,
+        tx,
+        series,
+        seriesKey,
+        state,
+      );
+    }),
+  );
+
+  const current = await loadNumberSeriesForShop(shop);
+  await saveNumberSeriesForShop(shop, {
+    ...current,
+    invoice: {
+      ...current.invoice,
+      startingNumber: series.startingNumber,
+      nextSequence: start,
+    },
+  });
+  return evaluateInvoiceTestReset(shop);
+}
+
 export async function resetVerifiedTestInvoiceNumbering(
   shop: string,
   options?: { confirmed?: boolean; spoofedTestConfirmation?: boolean },
@@ -644,6 +857,7 @@ export async function resetVerifiedTestInvoiceNumbering(
     return {
       ...eligibility,
       eligible: false,
+      canOpenTestScope: false,
       reason: "Reset Test Numbering requires explicit confirmation.",
     };
   }
@@ -665,74 +879,13 @@ export async function resetVerifiedTestInvoiceNumbering(
       seriesKey,
       tx,
     );
-    const nextGeneration = state.generation + 1;
-    const nextDocumentNumber = formatNumberSeriesValue(series, start);
-
-    await tx.$executeRaw`
-      INSERT INTO "DocumentNumberHighWater" (
-        id, shop, "documentType", "seriesKey", "lastAllocatedSequence",
-        generation, "activeLastAllocatedSequence", "createdAt", "updatedAt"
-      )
-      VALUES (
-        ${randomUUID()},
-        ${shop},
-        'invoice',
-        ${seriesKey},
-        ${state.lastAllocatedSequence ?? 0},
-        ${nextGeneration},
-        NULL,
-        CURRENT_TIMESTAMP,
-        CURRENT_TIMESTAMP
-      )
-      ON CONFLICT ("shop", "documentType", "seriesKey") DO UPDATE
-      SET
-        generation = ${nextGeneration},
-        "activeLastAllocatedSequence" = NULL,
-        "updatedAt" = CURRENT_TIMESTAMP
-    `;
-
-    await tx.$executeRaw`
-      INSERT INTO "DocumentNumberResetEvent" (
-        id, shop, "documentType", "seriesKey", generation, "previousGeneration",
-        "previousLastAllocatedSequence", "startingNumber", "nextDocumentNumber",
-        "createdAt"
-      )
-      VALUES (
-        ${randomUUID()},
-        ${shop},
-        'invoice',
-        ${seriesKey},
-        ${nextGeneration},
-        ${state.generation},
-        ${state.lastAllocatedSequence},
-        ${series.startingNumber},
-        ${nextDocumentNumber},
-        CURRENT_TIMESTAMP
-      )
-    `;
-
-    const settingsRows = await tx.$queryRaw<Array<{ numberSeries: unknown }>>`
-      SELECT "numberSeries"
-      FROM "ShopSettings"
-      WHERE shop = ${shop}
-      LIMIT 1
-    `;
-    const current = await loadNumberSeriesForShop(shop);
-    const nextSeries = {
-      ...current,
-      invoice: {
-        ...current.invoice,
-        nextSequence: start,
-      },
-    };
-    if (settingsRows[0]) {
-      await tx.$executeRaw`
-        UPDATE "ShopSettings"
-        SET "numberSeries" = ${JSON.stringify(nextSeries)}::jsonb,
-            "updatedAt" = CURRENT_TIMESTAMP
-        WHERE shop = ${shop}
-      `;
-    }
+    await advanceInvoiceNumberingGeneration(
+      shop,
+      tx,
+      series,
+      seriesKey,
+      state,
+    );
   }));
 
   const current = await loadNumberSeriesForShop(shop);

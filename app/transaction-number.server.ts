@@ -255,14 +255,19 @@ export async function recoverDocumentNumberFloor(
     [],
   );
 
-  const documentRows = await db.$queryRawUnsafe<
-    Array<{ sequence: number | null; documentNumber: string | null }>
-  >(
-    `SELECT ${table.sequenceColumn} AS sequence, ${table.numberColumn} AS "documentNumber"
+  // Sealed live/historical documents must not raise an isolated test-scope floor.
+  // Current-scope allocations are tracked via activeLastAllocated + generation
+  // reservations (+ post-reset events for invoices below).
+  const documentRows = isolatedGeneration
+    ? []
+    : await db.$queryRawUnsafe<
+        Array<{ sequence: number | null; documentNumber: string | null }>
+      >(
+        `SELECT ${table.sequenceColumn} AS sequence, ${table.numberColumn} AS "documentNumber"
      FROM ${table.table}
      WHERE shop = $1`,
-    shop,
-  );
+        shop,
+      );
 
   let documentLast: number | null = null;
   const numbers: string[] = [];

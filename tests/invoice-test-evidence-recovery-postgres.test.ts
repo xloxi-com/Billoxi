@@ -130,7 +130,11 @@ describe("isolated postgres invoice test evidence recovery", { skip: !isolated }
     const unknown = await evaluateInvoiceTestReset(shop);
     assert.equal(unknown.eligible, false);
     assert.match(unknown.reason, /unknown historical test status/i);
-    assert.match(String(unknown.alternative), /development store/i);
+    assert.equal(unknown.canOpenTestScope, true);
+    assert.match(
+      String(unknown.alternative),
+      /test numbering scope|development store/i,
+    );
 
     const updated = await applyTrustedSnapshotEvidenceToReservations(shop, {
       "INV-000001": snapshot(shop, "gid://shopify/Order/ev-1"),

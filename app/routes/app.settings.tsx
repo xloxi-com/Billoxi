@@ -102,6 +102,7 @@ import {
 import {
   evaluateInvoiceTestReset,
   invoiceResetFailedClosed,
+  openInvoiceTestNumberingScope,
   recoverInvoiceTestEvidenceFromShopify,
   resetVerifiedTestInvoiceNumbering,
 } from "../invoice-test-number-reset.server";
@@ -914,18 +915,22 @@ export async function action({ request }: ActionFunctionArgs) {
     const confirmed = String(formData.get("confirmReset") || "") === "1";
     try {
       const before = await evaluateInvoiceTestReset(session.shop);
-      if (!before.eligible) {
+      if (!before.eligible && !before.canOpenTestScope) {
         return Response.json(
           { saved: false, error: before.reason, invoiceTestReset: before },
           { status: 400 },
         );
       }
-      await resetVerifiedTestInvoiceNumbering(session.shop, {
-        confirmed,
-        spoofedTestConfirmation:
-          String(formData.get("shopifyTestOrder") || "") === "true" ||
-          String(formData.get("confirmTestInvoice") || "") === "1",
-      });
+      if (before.canOpenTestScope && !before.eligible) {
+        await openInvoiceTestNumberingScope(session.shop, { confirmed });
+      } else {
+        await resetVerifiedTestInvoiceNumbering(session.shop, {
+          confirmed,
+          spoofedTestConfirmation:
+            String(formData.get("shopifyTestOrder") || "") === "true" ||
+            String(formData.get("confirmTestInvoice") || "") === "1",
+        });
+      }
       const numberSeries = await loadNumberSeriesForShop(session.shop);
       const [
         lastAllocatedSequence,
@@ -3422,9 +3427,31 @@ export default function SettingsPage() {
                               {settingsT(language, "set.resetEligibility")}:{" "}
                               {invoiceTestReset.eligible
                                 ? settingsT(language, "set.resetEligible")
-                                : settingsT(language, "set.resetProtected")}
+                                : invoiceTestReset.canOpenTestScope
+                                  ? settingsT(
+                                      language,
+                                      "set.resetOpenTestScopeEligible",
+                                    )
+                                  : settingsT(language, "set.resetProtected")}
                             </Text>
-                            {!invoiceTestReset.eligible ? (
+                            {invoiceTestReset.testScopeActive ? (
+                              <Banner tone="success">
+                                <p>
+                                  {settingsT(
+                                    language,
+                                    "set.testScopeActiveHelp",
+                                  )}
+                                </p>
+                              </Banner>
+                            ) : null}
+                            {!invoiceTestReset.eligible &&
+                            !invoiceTestReset.canOpenTestScope ? (
+                              <Banner tone="warning">
+                                <p>{invoiceTestReset.reason}</p>
+                              </Banner>
+                            ) : null}
+                            {!invoiceTestReset.eligible &&
+                            invoiceTestReset.canOpenTestScope ? (
                               <Banner tone="warning">
                                 <p>{invoiceTestReset.reason}</p>
                               </Banner>
@@ -3444,7 +3471,8 @@ export default function SettingsPage() {
                                 </p>
                               </Banner>
                             ) : null}
-                            {!invoiceTestReset.eligible ? (
+                            {!invoiceTestReset.eligible &&
+                            !invoiceTestReset.canOpenTestScope ? (
                               <Text as="p" tone="subdued">
                                 {settingsT(
                                   language,
@@ -3453,7 +3481,8 @@ export default function SettingsPage() {
                               </Text>
                             ) : null}
                             <InlineStack gap="300">
-                              {!invoiceTestReset.eligible ? (
+                              {!invoiceTestReset.eligible &&
+                              !invoiceTestReset.canOpenTestScope ? (
                                 <Button
                                   disabled={
                                     isNumberSeriesDirty ||
@@ -3478,7 +3507,8 @@ export default function SettingsPage() {
                               <Button
                                 tone="critical"
                                 disabled={
-                                  !invoiceTestReset.eligible ||
+                                  (!invoiceTestReset.eligible &&
+                                    !invoiceTestReset.canOpenTestScope) ||
                                   isNumberSeriesDirty ||
                                   isSaving ||
                                   isPeekingSeries
@@ -3522,7 +3552,16 @@ export default function SettingsPage() {
                             <Modal.Section>
                               <BlockStack gap="200">
                                 <Text as="p">
-                                  {settingsT(language, "set.resetConfirmBody")}
+                                  {invoiceTestReset.canOpenTestScope &&
+                                  !invoiceTestReset.eligible
+                                    ? settingsT(
+                                        language,
+                                        "set.resetOpenTestScopeConfirmBody",
+                                      )
+                                    : settingsT(
+                                        language,
+                                        "set.resetConfirmBody",
+                                      )}
                                 </Text>
                                 <Text as="p">
                                   {settingsT(language, "set.colNextNumber")}:{" "}
