@@ -148,37 +148,63 @@ model InvoiceNumberHighWater {
 }
 
 /// Per shop, document type, and prefix/suffix series high-water mark.
+/// lastAllocatedSequence is the permanent historical maximum and is never lowered.
+/// After an eligible test reset, generation increments and activeLastAllocatedSequence
+/// tracks the isolated current sequence.
 model DocumentNumberHighWater {
-  id                    String   @id @default(cuid())
-  shop                  String
-  documentType          String
-  seriesKey             String
-  lastAllocatedSequence Int
-  createdAt             DateTime @default(now())
-  updatedAt             DateTime @updatedAt
+  id                           String   @id @default(cuid())
+  shop                         String
+  documentType                 String
+  seriesKey                    String
+  lastAllocatedSequence        Int
+  generation                   Int      @default(1)
+  activeLastAllocatedSequence  Int?
+  createdAt                    DateTime @default(now())
+  updatedAt                    DateTime @updatedAt
 
   @@unique([shop, documentType, seriesKey])
   @@index([shop, documentType])
 }
 
 /// Permanent allocation history. Claimed numbers stay unique; deleted or
-/// released history rows may repeat a display number after eligible tail reuse.
+/// released history rows may repeat a display number after eligible tail reuse
+/// or an isolated verified test-series reset.
 model DocumentNumberReservation {
-  id              String   @id @default(cuid())
-  shop            String
-  documentType    String
-  seriesKey       String
-  sequence        Int
-  documentNumber  String
-  documentId      String?
-  orderGid        String?
-  lifecycleStatus String
-  allocatedAt     DateTime @default(now())
+  id                         String   @id @default(cuid())
+  shop                       String
+  documentType               String
+  seriesKey                  String
+  sequence                   Int
+  documentNumber             String
+  documentId                 String?
+  orderGid                   String?
+  lifecycleStatus            String
+  generation                 Int      @default(1)
+  shopifyTestOrder           Boolean?
+  protectedFinancialHistory  Boolean?
+  unissued                   Boolean?
+  allocatedAt                DateTime @default(now())
 
   @@index([shop, documentType, documentNumber])
   @@index([shop, documentType, seriesKey, sequence])
   @@index([shop, documentType])
   @@index([documentId])
+}
+
+/// Durable audit of explicit test numbering resets. Historical reservations stay.
+model DocumentNumberResetEvent {
+  id                              String   @id @default(cuid())
+  shop                            String
+  documentType                    String
+  seriesKey                       String
+  generation                      Int
+  previousGeneration              Int
+  previousLastAllocatedSequence   Int?
+  startingNumber                  String
+  nextDocumentNumber              String
+  createdAt                       DateTime @default(now())
+
+  @@index([shop, documentType, seriesKey, createdAt])
 }
 
 /** Draft invoices — separate from issued OrderInvoiceStatus. */

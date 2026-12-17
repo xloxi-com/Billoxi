@@ -543,9 +543,11 @@ async function deleteInvoiceRecord(
           sequence: number | null;
           voidedAt: Date | null;
           lifecycleStatus: string | null;
+          financialSnapshot: unknown;
         }>
       >`
-        SELECT id, "documentNumber", sequence, "voidedAt", "lifecycleStatus"
+        SELECT id, "documentNumber", sequence, "voidedAt", "lifecycleStatus",
+               "financialSnapshot"
         FROM "OrderInvoiceStatus"
         WHERE shop = ${shop}
           AND id = ${invoice.id}
@@ -592,6 +594,19 @@ async function deleteInvoiceRecord(
         WHERE shop = ${shop}
           AND "replacesInvoiceId" = ${invoice.id}
       `;
+
+      const snapshot =
+        current[0].financialSnapshot &&
+        typeof current[0].financialSnapshot === "object"
+          ? (current[0].financialSnapshot as Record<string, unknown>)
+          : null;
+      const { recordInvoiceReservationEvidence } = await import(
+        "./invoice-test-number-reset.server"
+      );
+      await recordInvoiceReservationEvidence(shop, invoice.id, snapshot, {
+        unissued: !snapshot,
+        db: tx,
+      });
 
       await tx.$executeRaw`
         DELETE FROM "OrderInvoiceStatus"

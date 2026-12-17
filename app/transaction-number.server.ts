@@ -135,6 +135,73 @@ export async function acquireDocumentNumberLock(
   }
 }
 
+export type DocumentNumberSeriesState = {
+  generation: number;
+  lastAllocatedSequence: number | null;
+  activeLastAllocatedSequence: number | null;
+};
+
+function isMissingColumnError(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  return /\b42703\b/.test(message) || /column .* does not exist/i.test(message);
+}
+
+export async function readDocumentNumberSeriesState(
+  shop: string,
+  documentType: NumberSeriesModuleId,
+  seriesKey: string,
+  db: QueryClient = prisma,
+): Promise<DocumentNumberSeriesState> {
+  try {
+    const rows = await db.$queryRaw<
+      Array<{
+        generation: number | null;
+        lastAllocatedSequence: number | null;
+        activeLastAllocatedSequence: number | null;
+      }>
+    >`
+      SELECT generation, "lastAllocatedSequence", "activeLastAllocatedSequence"
+      FROM "DocumentNumberHighWater"
+      WHERE shop = ${shop}
+        AND "documentType" = ${documentType}
+        AND "seriesKey" = ${seriesKey}
+      LIMIT 1
+    `;
+    const generation =
+      typeof rows[0]?.generation === "number" && rows[0].generation > 0
+        ? Math.floor(rows[0].generation)
+        : 1;
+    return {
+      generation,
+      lastAllocatedSequence: rows[0]?.lastAllocatedSequence ?? null,
+      activeLastAllocatedSequence:
+        rows[0]?.activeLastAllocatedSequence ??
+        (generation === 1 ? rows[0]?.lastAllocatedSequence ?? null : null),
+    };
+  } catch (error) {
+    if (isMissingRelationError(error) || isMissingColumnError(error)) {
+      const rows = await readRows(
+        () =>
+          db.$queryRaw<Array<{ lastAllocatedSequence: number | null }>>`
+            SELECT "lastAllocatedSequence"
+            FROM "DocumentNumberHighWater"
+            WHERE shop = ${shop}
+              AND "documentType" = ${documentType}
+              AND "seriesKey" = ${seriesKey}
+            LIMIT 1
+          `,
+        [],
+      );
+      return {
+        generation: 1,
+        lastAllocatedSequence: rows[0]?.lastAllocatedSequence ?? null,
+        activeLastAllocatedSequence: rows[0]?.lastAllocatedSequence ?? null,
+      };
+    }
+    throw error;
+  }
+}
+
 export async function recoverDocumentNumberFloor(
   shop: string,
   documentType: NumberSeriesModuleId,
@@ -143,30 +210,39 @@ export async function recoverDocumentNumberFloor(
 ): Promise<DocumentNumberFloor> {
   const seriesKey = seriesKeyFromEntry(entry);
   const table = DOCUMENT_TABLES[documentType];
-
-  const highWaterRows = await readRows(
-    () =>
-      db.$queryRaw<Array<{ lastAllocatedSequence: number | null }>>`
-        SELECT "lastAllocatedSequence"
-        FROM "DocumentNumberHighWater"
-        WHERE shop = ${shop}
-          AND "documentType" = ${documentType}
-          AND "seriesKey" = ${seriesKey}
-        LIMIT 1
-      `,
-    [],
+  const seriesState = await readDocumentNumberSeriesState(
+    shop,
+    documentType,
+    seriesKey,
+    db,
   );
+  const isolatedGeneration = seriesState.generation > 1;
+
+  const highWaterRows = isolatedGeneration
+    ? [{ lastAllocatedSequence: seriesState.activeLastAllocatedSequence }]
+    : [{ lastAllocatedSequence: seriesState.lastAllocatedSequence }];
 
   const reservationRows = await readRows(
     () =>
-      db.$queryRaw<
-        Array<{ sequence: number | null; documentNumber: string | null }>
-      >`
-        SELECT sequence, "documentNumber"
-        FROM "DocumentNumberReservation"
-        WHERE shop = ${shop}
-          AND "documentType" = ${documentType}
-      `,
+      isolatedGeneration
+        ? db.$queryRaw<
+            Array<{ sequence: number | null; documentNumber: string | null }>
+          >`
+            SELECT sequence, "documentNumber"
+            FROM "DocumentNumberReservation"
+            WHERE shop = ${shop}
+              AND "documentType" = ${documentType}
+              AND "seriesKey" = ${seriesKey}
+              AND generation = ${seriesState.generation}
+          `
+        : db.$queryRaw<
+            Array<{ sequence: number | null; documentNumber: string | null }>
+          >`
+            SELECT sequence, "documentNumber"
+            FROM "DocumentNumberReservation"
+            WHERE shop = ${shop}
+              AND "documentType" = ${documentType}
+          `,
     [],
   );
 
@@ -198,15 +274,40 @@ export async function recoverDocumentNumberFloor(
 
   let eventLast: number | null = null;
   if (documentType === "invoice") {
+    const resetRows = isolatedGeneration
+      ? await readRows(
+          () =>
+            db.$queryRaw<Array<{ createdAt: Date }>>`
+              SELECT "createdAt"
+              FROM "DocumentNumberResetEvent"
+              WHERE shop = ${shop}
+                AND "documentType" = 'invoice'
+                AND "seriesKey" = ${seriesKey}
+              ORDER BY "createdAt" DESC
+              LIMIT 1
+            `,
+          [],
+        )
+      : [];
+    const resetAt = resetRows[0]?.createdAt ?? null;
     const eventRows = await readRows(
       () =>
-        db.$queryRaw<Array<{ documentNumber: string | null }>>`
-          SELECT DISTINCT "documentNumber"
-          FROM "DocumentEventLog"
-          WHERE shop = ${shop}
-            AND "documentKind" = 'invoice'
-            AND "documentNumber" IS NOT NULL
-        `,
+        resetAt
+          ? db.$queryRaw<Array<{ documentNumber: string | null }>>`
+              SELECT DISTINCT "documentNumber"
+              FROM "DocumentEventLog"
+              WHERE shop = ${shop}
+                AND "documentKind" = 'invoice'
+                AND "documentNumber" IS NOT NULL
+                AND "createdAt" >= ${resetAt}
+            `
+          : db.$queryRaw<Array<{ documentNumber: string | null }>>`
+              SELECT DISTINCT "documentNumber"
+              FROM "DocumentEventLog"
+              WHERE shop = ${shop}
+                AND "documentKind" = 'invoice'
+                AND "documentNumber" IS NOT NULL
+            `,
       [],
     );
     eventLast = highestParsedInvoiceSequence(
@@ -222,7 +323,7 @@ export async function recoverDocumentNumberFloor(
       entry,
     ).last;
 
-    if ((entry.prefix ?? "") === "INV-") {
+    if ((entry.prefix ?? "") === "INV-" && !isolatedGeneration) {
       const legacyHighWater = await readRows(
         () =>
           db.$queryRaw<Array<{ lastAllocatedSequence: number | null }>>`
@@ -273,6 +374,12 @@ async function findReclaimableInvoiceTailSequence(
   }
 
   const seriesKey = seriesKeyFromEntry(entry);
+  const seriesState = await readDocumentNumberSeriesState(
+    shop,
+    "invoice",
+    seriesKey,
+    db,
+  );
   const latest = await readRows(
     () =>
       db.$queryRaw<
@@ -288,6 +395,7 @@ async function findReclaimableInvoiceTailSequence(
           AND "documentType" = 'invoice'
           AND "seriesKey" = ${seriesKey}
           AND sequence = ${historicalLast}
+          AND generation = ${seriesState.generation}
         ORDER BY "allocatedAt" DESC
         LIMIT 1
       `,
@@ -390,15 +498,24 @@ async function persistHighWater(
   seriesKey: string,
   sequence: number,
 ) {
+  const state = await readDocumentNumberSeriesState(
+    shop,
+    documentType,
+    seriesKey,
+    tx,
+  );
   await tx.$executeRaw`
     INSERT INTO "DocumentNumberHighWater" (
-      id, shop, "documentType", "seriesKey", "lastAllocatedSequence", "createdAt", "updatedAt"
+      id, shop, "documentType", "seriesKey", "lastAllocatedSequence",
+      generation, "activeLastAllocatedSequence", "createdAt", "updatedAt"
     )
     VALUES (
       ${randomUUID()},
       ${shop},
       ${documentType},
       ${seriesKey},
+      ${sequence},
+      ${state.generation},
       ${sequence},
       CURRENT_TIMESTAMP,
       CURRENT_TIMESTAMP
@@ -408,6 +525,10 @@ async function persistHighWater(
       "lastAllocatedSequence" = GREATEST(
         "DocumentNumberHighWater"."lastAllocatedSequence",
         EXCLUDED."lastAllocatedSequence"
+      ),
+      "activeLastAllocatedSequence" = GREATEST(
+        COALESCE("DocumentNumberHighWater"."activeLastAllocatedSequence", 0),
+        EXCLUDED."activeLastAllocatedSequence"
       ),
       "updatedAt" = CURRENT_TIMESTAMP
   `;
@@ -538,10 +659,16 @@ export async function reserveDocumentNumber(
     }
   }
 
+  const generationState = await readDocumentNumberSeriesState(
+    args.shop,
+    args.documentType,
+    seriesKey,
+    tx,
+  );
   await tx.$executeRaw`
     INSERT INTO "DocumentNumberReservation" (
       id, shop, "documentType", "seriesKey", sequence, "documentNumber",
-      "documentId", "orderGid", "lifecycleStatus", "allocatedAt"
+      "documentId", "orderGid", "lifecycleStatus", generation, "allocatedAt"
     )
     VALUES (
       ${randomUUID()},
@@ -553,6 +680,7 @@ export async function reserveDocumentNumber(
       ${args.documentId ?? null},
       ${args.orderGid ?? null},
       ${args.lifecycleStatus ?? "issued"},
+      ${generationState.generation},
       CURRENT_TIMESTAMP
     )
   `;
@@ -607,9 +735,9 @@ export async function releaseEligibleInvoiceTail(
   if (!args.documentNumber || args.sequence == null) return false;
 
   const reservation = await tx.$queryRaw<
-    Array<{ id: string; seriesKey: string; sequence: number }>
+    Array<{ id: string; seriesKey: string; sequence: number; generation: number | null }>
   >`
-    SELECT id, "seriesKey", sequence
+    SELECT id, "seriesKey", sequence, generation
     FROM "DocumentNumberReservation"
     WHERE shop = ${args.shop}
       AND "documentType" = 'invoice'
@@ -652,12 +780,22 @@ export async function releaseEligibleInvoiceTail(
     return false;
   }
 
+  const seriesState = await readDocumentNumberSeriesState(
+    args.shop,
+    "invoice",
+    seriesKey,
+    tx,
+  );
+  const reservationGeneration = reservation[0]?.generation ?? 1;
+  if (reservationGeneration !== seriesState.generation) return false;
+
   const higher = await tx.$queryRaw<Array<{ sequence: number }>>`
     SELECT sequence
     FROM "DocumentNumberReservation"
     WHERE shop = ${args.shop}
       AND "documentType" = 'invoice'
       AND "seriesKey" = ${seriesKey}
+      AND generation = ${seriesState.generation}
       AND sequence > ${args.sequence}
     LIMIT 1
   `;
@@ -669,6 +807,7 @@ export async function releaseEligibleInvoiceTail(
     WHERE shop = ${args.shop}
       AND "documentType" = 'invoice'
       AND "documentNumber" = ${args.documentNumber}
+      AND generation = ${seriesState.generation}
       AND "lifecycleStatus" = 'deleted'
       AND (
         "documentId" = ${args.invoiceId}
@@ -814,10 +953,16 @@ export async function recordExistingDocumentNumber(
     [],
   );
   if (!claimed[0]) {
+    const generationState = await readDocumentNumberSeriesState(
+      args.shop,
+      args.documentType,
+      seriesKey,
+      tx,
+    );
     await tx.$executeRaw`
       INSERT INTO "DocumentNumberReservation" (
         id, shop, "documentType", "seriesKey", sequence, "documentNumber",
-        "documentId", "orderGid", "lifecycleStatus", "allocatedAt"
+        "documentId", "orderGid", "lifecycleStatus", generation, "allocatedAt"
       )
       VALUES (
         ${randomUUID()},
@@ -829,6 +974,7 @@ export async function recordExistingDocumentNumber(
         ${args.documentId ?? null},
         ${args.orderGid ?? null},
         ${args.lifecycleStatus ?? "issued"},
+        ${generationState.generation},
         CURRENT_TIMESTAMP
       )
     `;

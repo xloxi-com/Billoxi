@@ -143,6 +143,18 @@ async function getLastInvoiceSequence(
   const entry = invoiceSeriesEntry(
     series ?? (await loadNumberSeriesEntryForShop(shop, "invoice")),
   );
+  const { readDocumentNumberSeriesState, recoverDocumentNumberFloor } =
+    await import("./transaction-number.server");
+  const { seriesKeyFromEntry } = await import("./transaction-number");
+  const seriesState = await readDocumentNumberSeriesState(
+    shop,
+    "invoice",
+    seriesKeyFromEntry(entry),
+  );
+  if (seriesState.generation > 1) {
+    const floor = await recoverDocumentNumberFloor(shop, "invoice", entry);
+    return floor.lastAllocatedSequence;
+  }
   const recovered = await recoverInvoiceNumberHistory(shop, entry);
   const engineLast = await persistRecoveredDocumentFloor(shop, "invoice", entry);
   const last =
@@ -532,6 +544,13 @@ export async function markOrderInvoiced(shop: string, orderGid: string) {
           )
         `;
       }
+      const { recordInvoiceReservationEvidence } = await import(
+        "./invoice-test-number-reset.server"
+      );
+      await recordInvoiceReservationEvidence(shop, invoiceId, null, {
+        unissued: true,
+        db: tx,
+      });
 
       return {
         documentNumber: allocated.documentNumber,
@@ -758,6 +777,15 @@ export async function markOrderInvoicedWithSnapshot(
             CURRENT_TIMESTAMP
           )
         `;
+        const { recordInvoiceReservationEvidence } = await import(
+          "./invoice-test-number-reset.server"
+        );
+        await recordInvoiceReservationEvidence(
+          shop,
+          invoiceId,
+          payload as unknown as Record<string, unknown>,
+          { db: tx },
+        );
 
         return {
           documentNumber: allocated.documentNumber,

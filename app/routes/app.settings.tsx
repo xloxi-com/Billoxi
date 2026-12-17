@@ -23,6 +23,7 @@ import {
   Banner,
   Badge,
   Divider,
+  Modal,
   Box,
   Collapsible,
   DataTable,
@@ -98,6 +99,11 @@ import {
   peekNextDocumentNumber,
   validateSeriesSettingsAgainstFloor,
 } from "../transaction-number.server";
+import {
+  evaluateInvoiceTestReset,
+  invoiceResetFailedClosed,
+  resetVerifiedTestInvoiceNumbering,
+} from "../invoice-test-number-reset.server";
 import { DOCUMENT_NUMBER_TYPES } from "../transaction-number";
 import {
   GMAIL_SMTP_PRESET,
@@ -209,6 +215,11 @@ function getNumberSeriesAlreadyUsedError(
       Number.isFinite(startAt) && startAt >= 0 ? startAt : 1;
     const previousStart =
       Number.isFinite(prevStart) && prevStart >= 0 ? prevStart : null;
+
+    const seriesChanged =
+      entry.prefix !== saved[moduleId].prefix ||
+      (entry.suffix ?? "") !== (saved[moduleId].suffix ?? "");
+    if (seriesChanged) continue;
 
     if (
       (previousStart == null || previousStart !== start) &&
@@ -545,6 +556,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
     session.shop,
     numberSeries.invoice,
   );
+  const invoiceTestReset = await evaluateInvoiceTestReset(session.shop);
   return {
     storeDetails,
     smtpSettings: redactSmtpPassword(smtpSettings),
@@ -554,6 +566,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
     lastAllocatedByModule,
     nextPreviewByModule,
     reclaimableInvoiceSequence,
+    invoiceTestReset,
     invoiceDigitWidth,
     hasSmtpPassword: Boolean(smtpSettings.password),
     creditNoteSettings,
@@ -828,6 +841,82 @@ export async function action({ request }: ActionFunctionArgs) {
     };
   }
 
+  if (intent === "reset-test-numbering") {
+    const confirmed = String(formData.get("confirmReset") || "") === "1";
+    try {
+      const before = await evaluateInvoiceTestReset(session.shop);
+      if (!before.eligible) {
+        return Response.json(
+          { saved: false, error: before.reason, invoiceTestReset: before },
+          { status: 400 },
+        );
+      }
+      await resetVerifiedTestInvoiceNumbering(session.shop, {
+        confirmed,
+        spoofedTestConfirmation:
+          String(formData.get("shopifyTestOrder") || "") === "true" ||
+          String(formData.get("confirmTestInvoice") || "") === "1",
+      });
+      const numberSeries = await loadNumberSeriesForShop(session.shop);
+      const [
+        lastAllocatedSequence,
+        lastInvoiceSequence,
+        lastDraftSequence,
+        lastReturnSequence,
+        lastCreditNoteSequence,
+        lastPackingSlipSequence,
+        invoiceDigitWidth,
+        invoiceTestReset,
+      ] = await Promise.all([
+        getLastAllocatedSequence(session.shop),
+        getLastInvoiceAllocatedSequence(session.shop),
+        getLastDraftAllocatedSequence(session.shop),
+        getLastReturnAllocatedSequence(session.shop),
+        getLastCreditNoteAllocatedSequence(session.shop),
+        getLastPackingSlipAllocatedSequence(session.shop),
+        getInvoiceNumberDigitWidth(session.shop),
+        evaluateInvoiceTestReset(session.shop),
+      ]);
+      const nextPreviewByModule = {} as Record<NumberSeriesModuleId, string>;
+      for (const moduleId of DOCUMENT_NUMBER_TYPES) {
+        nextPreviewByModule[moduleId] = (
+          await peekNextDocumentNumber(
+            session.shop,
+            moduleId,
+            numberSeries[moduleId],
+          )
+        ).documentNumber;
+      }
+      return {
+        saved: true,
+        section: "number-series" as const,
+        reset: true,
+        numberSeries,
+        lastAllocatedSequence,
+        lastAllocatedByModule: {
+          "sales-order": lastAllocatedSequence,
+          invoice: lastInvoiceSequence,
+          draft: lastDraftSequence,
+          return: lastReturnSequence,
+          "credit-note": lastCreditNoteSequence,
+          "packing-slip": lastPackingSlipSequence,
+        } satisfies Record<NumberSeriesModuleId, number | null>,
+        nextPreviewByModule,
+        reclaimableInvoiceSequence: await getReclaimableInvoiceTailSequence(
+          session.shop,
+          numberSeries.invoice,
+        ),
+        invoiceDigitWidth,
+        invoiceTestReset,
+      };
+    } catch (error) {
+      return Response.json(
+        { saved: false, error: invoiceResetFailedClosed(error) },
+        { status: 400 },
+      );
+    }
+  }
+
   if (intent === "save-number-series") {
     const raw = formData.get("numberSeries");
     if (typeof raw !== "string") {
@@ -871,6 +960,9 @@ export async function action({ request }: ActionFunctionArgs) {
     const invoiceLast = await getLastInvoiceAllocatedSequence(session.shop);
     const invoiceEntry = numberSeries.invoice;
     const previousInvoice = previous.invoice;
+    const invoiceSeriesChanged =
+      invoiceEntry.prefix !== previousInvoice.prefix ||
+      (invoiceEntry.suffix ?? "") !== (previousInvoice.suffix ?? "");
     const invoiceStart = Number.parseInt(invoiceEntry.startingNumber, 10);
     const previousInvoiceStart = Number.parseInt(
       previousInvoice.startingNumber,
@@ -883,6 +975,7 @@ export async function action({ request }: ActionFunctionArgs) {
         ? previousInvoiceStart
         : null;
     if (
+      !invoiceSeriesChanged &&
       invoiceLast != null &&
       (previousInvoiceStartAt == null ||
         previousInvoiceStartAt !== invoiceStartAt) &&
@@ -1135,6 +1228,8 @@ export default function SettingsPage() {
   const [reclaimableInvoiceSequence, setReclaimableInvoiceSequence] = useState<
     number | null
   >(data.reclaimableInvoiceSequence);
+  const [invoiceTestReset, setInvoiceTestReset] = useState(data.invoiceTestReset);
+  const [resetModalOpen, setResetModalOpen] = useState(false);
   const [invoiceDigitWidth, setInvoiceDigitWidth] = useState(
     data.invoiceDigitWidth,
   );
@@ -1307,6 +1402,7 @@ export default function SettingsPage() {
     setLastAllocatedByModule(data.lastAllocatedByModule);
     setNextPreviewByModule(data.nextPreviewByModule);
     setReclaimableInvoiceSequence(data.reclaimableInvoiceSequence);
+    setInvoiceTestReset(data.invoiceTestReset);
     setInvoiceDigitWidth(data.invoiceDigitWidth);
     setIsNumberSeriesDirty(false);
     setIsEditingSeries(false);
@@ -1314,6 +1410,7 @@ export default function SettingsPage() {
     data.numberSeries,
     data.nextPreviewByModule,
     data.reclaimableInvoiceSequence,
+    data.invoiceTestReset,
     data.lastAllocatedSequence,
     data.lastAllocatedByModule,
     data.invoiceDigitWidth,
@@ -1411,6 +1508,17 @@ export default function SettingsPage() {
         setInvoiceDigitWidth(fetcher.data.invoiceDigitWidth);
       }
       if (
+        "invoiceTestReset" in fetcher.data &&
+        fetcher.data.invoiceTestReset
+      ) {
+        setInvoiceTestReset(
+          fetcher.data.invoiceTestReset as typeof invoiceTestReset,
+        );
+      }
+      if ("reset" in fetcher.data && fetcher.data.reset) {
+        setResetModalOpen(false);
+      }
+      if (
         "nextPreviewByModule" in fetcher.data &&
         fetcher.data.nextPreviewByModule
       ) {
@@ -1461,6 +1569,10 @@ export default function SettingsPage() {
               ? "Multi currency settings saved"
               : fetcher.data.section === "email-templates"
                 ? "Email templates saved"
+                : fetcher.data.section === "number-series" &&
+                    "reset" in fetcher.data &&
+                    fetcher.data.reset
+                  ? "Test numbering reset"
                 : fetcher.data.section === "number-series"
                   ? "Transaction numbers saved"
                   : fetcher.data.section === "store-details" &&
@@ -2945,6 +3057,109 @@ export default function SettingsPage() {
                               {settingsT(language, "set.unsaved")}
                             </Text>
                           ) : null}
+
+                          <Divider />
+
+                          <BlockStack gap="200">
+                            <Text as="h3" variant="headingSm">
+                              {settingsT(language, "set.resetTestNumbering")}
+                            </Text>
+                            <Text as="p" tone="subdued">
+                              {settingsT(language, "set.resetTestNumberingHelp")}
+                            </Text>
+                            <Text as="p">
+                              {settingsT(language, "set.colModule")}: Invoice
+                            </Text>
+                            <Text as="p">
+                              {settingsT(language, "set.colPrefix")}:{" "}
+                              {invoiceTestReset.prefix || "—"}
+                            </Text>
+                            <Text as="p">
+                              {settingsT(language, "set.colStarting")}:{" "}
+                              {invoiceTestReset.startingNumber}
+                            </Text>
+                            <Text as="p">
+                              {settingsT(language, "set.colNextNumber")}:{" "}
+                              {invoiceTestReset.currentNextNumber}
+                            </Text>
+                            <Text as="p">
+                              {settingsT(language, "set.resetDocumentCount")}:{" "}
+                              {invoiceTestReset.currentDocumentCount}
+                            </Text>
+                            <Text as="p">
+                              {settingsT(language, "set.resetNumberAfter")}:{" "}
+                              {invoiceTestReset.numberAfterReset}
+                            </Text>
+                            <Text as="p">
+                              {settingsT(language, "set.resetEligibility")}:{" "}
+                              {invoiceTestReset.eligible
+                                ? settingsT(language, "set.resetEligible")
+                                : invoiceTestReset.reason}
+                            </Text>
+                            {invoiceTestReset.alternative ? (
+                              <Banner tone="warning">
+                                <p>{invoiceTestReset.alternative}</p>
+                              </Banner>
+                            ) : null}
+                            <InlineStack>
+                              <Button
+                                tone="critical"
+                                disabled={
+                                  !invoiceTestReset.eligible ||
+                                  fetcher.state !== "idle"
+                                }
+                                onClick={() => setResetModalOpen(true)}
+                              >
+                                {settingsT(language, "set.resetTestNumbering")}
+                              </Button>
+                            </InlineStack>
+                          </BlockStack>
+
+                          <Modal
+                            open={resetModalOpen}
+                            onClose={() => {
+                              if (fetcher.state === "idle") setResetModalOpen(false);
+                            }}
+                            title={settingsT(language, "set.resetConfirmTitle")}
+                            primaryAction={{
+                              content: settingsT(language, "set.resetTestNumbering"),
+                              destructive: true,
+                              loading: fetcher.state !== "idle",
+                              disabled: fetcher.state !== "idle",
+                              onAction: () => {
+                                fetcher.submit(
+                                  {
+                                    intent: "reset-test-numbering",
+                                    confirmReset: "1",
+                                  },
+                                  { method: "post" },
+                                );
+                              },
+                            }}
+                            secondaryActions={[
+                              {
+                                content: settingsT(language, "set.cancel"),
+                                disabled: fetcher.state !== "idle",
+                                onAction: () => setResetModalOpen(false),
+                              },
+                            ]}
+                          >
+                            <Modal.Section>
+                              <BlockStack gap="200">
+                                <Text as="p">
+                                  {settingsT(language, "set.resetConfirmBody")}
+                                </Text>
+                                <Text as="p">
+                                  {settingsT(language, "set.colNextNumber")}:{" "}
+                                  {invoiceTestReset.currentNextNumber}
+                                </Text>
+                                <Text as="p">
+                                  {settingsT(language, "set.resetNumberAfter")}:{" "}
+                                  {invoiceTestReset.numberAfterReset}
+                                </Text>
+                              </BlockStack>
+                            </Modal.Section>
+                          </Modal>
 
                           <Divider />
 
