@@ -138,6 +138,7 @@ import {
   saveSmtpSettingsForShop,
   saveStoreDetailsForShop,
 } from "../shop-settings.server";
+import { maintenanceActionResult } from "../financial-maintenance.server";
 import { markSetupGuideStep, loadAdminLanguage, saveAdminLanguage } from "../setup-guide.server";
 import {
   ADMIN_UI_LANGUAGES,
@@ -574,6 +575,21 @@ export async function clientLoader({
 }
 
 export async function action({ request }: ActionFunctionArgs) {
+  try {
+    return await settingsAction(request);
+  } catch (error) {
+    const maintenance = maintenanceActionResult(error);
+    if (maintenance) {
+      return Response.json(
+        { saved: false, ok: false, error: maintenance.error },
+        { status: maintenance.status },
+      );
+    }
+    throw error;
+  }
+}
+
+async function settingsAction(request: Request) {
   const { session, admin, billing } = await requireAdminAuth(request);
   const formData = await request.formData();
   const intent = formData.get("intent");

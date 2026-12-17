@@ -131,6 +131,7 @@ import {
   markInvoiceListNeedsFreshLoad,
 } from "../invoice-list-fresh.client";
 import { loadSelectedTemplateForShop, loadSmtpSettingsForShop } from "../shop-settings.server";
+import { maintenanceActionResult } from "../financial-maintenance.server";
 import { isSmtpReadyForSend, SMTP_REQUIRED_NOTICE } from "../smtp-settings";
 import {
   INVOICED_VIEW_INDEX,
@@ -522,6 +523,21 @@ export function shouldRevalidate({
 }
 
 export const action = async ({ request }: ActionFunctionArgs) => {
+  try {
+    return await salesOrderIndexAction(request);
+  } catch (error) {
+    const maintenance = maintenanceActionResult(error);
+    if (maintenance) {
+      return Response.json(
+        { ok: false, error: maintenance.error },
+        { status: maintenance.status },
+      );
+    }
+    throw error;
+  }
+};
+
+async function salesOrderIndexAction(request: Request) {
   const { session, admin } = await requireAdminAuth(request);
   const formData = await request.formData();
   const intent = String(formData.get("intent") || "");
@@ -647,8 +663,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       await Promise.all(
         orderIds.map(async (orderId) => {
           const gid = toOrderGid(orderId);
+          const invoiceId =
+            String(
+              formData.get(`invoiceId:${orderId}`) ||
+                formData.get("invoiceId") ||
+                "",
+            ).trim() || null;
           const documentNumber = await markOrderCreditNote(session.shop, gid, {
             reason,
+            invoiceId,
           });
           creditNoteNumbers[orderId] = documentNumber;
           creditNoteNumbers[gid] = documentNumber;
@@ -1406,10 +1429,14 @@ export default function SalesOrderPage() {
         const { downloadSalesOrderDomPdfFromList } = await import(
           "../sales-order-dom-export.client"
         );
+        const selected = orders.find(
+          (row) => row.id === orderId || row.id.endsWith(`/${orderId}`),
+        );
         await downloadSalesOrderDomPdfFromList({
           orderId,
           templateId: activeTemplateId(),
           documentKind: activeDocumentKind,
+          invoiceId: selected?.invoiceId || null,
         });
         if (typeof shopify !== "undefined" && shopify.toast) {
           shopify.toast.show("PDF downloaded");
@@ -1437,10 +1464,14 @@ export default function SalesOrderPage() {
         const { printSalesOrderDomPdfFromList } = await import(
           "../sales-order-dom-export.client"
         );
+        const selected = orders.find(
+          (row) => row.id === orderId || row.id.endsWith(`/${orderId}`),
+        );
         await printSalesOrderDomPdfFromList({
           orderId,
           templateId: activeTemplateId(),
           documentKind: activeDocumentKind,
+          invoiceId: selected?.invoiceId || null,
         });
       } catch (error) {
         console.error("Quick PDF print failed:", error);
@@ -1470,6 +1501,7 @@ export default function SalesOrderPage() {
       packingSlipNumber?: string;
       returnNumber?: string;
       draftNumber?: string;
+      invoiceId?: string;
     }) => {
       const email = order.email.trim();
       if (!email) {
@@ -1520,11 +1552,13 @@ export default function SalesOrderPage() {
           orderId: order.id,
           templateId: activeTemplateId(),
           documentKind,
+          invoiceId: order.invoiceId || null,
         });
 
         const formData = new FormData();
         formData.set("orderId", order.id);
         formData.set("documentKind", documentKind);
+        if (order.invoiceId) formData.set("invoiceId", order.invoiceId);
         formData.set("toEmail", email);
         formData.set("documentNumber", docName);
         formData.set("orderName", order.name);
@@ -1649,6 +1683,7 @@ export default function SalesOrderPage() {
     const formData = new FormData();
     formData.set("intent", "create-credit-note");
     formData.append("orderIds", selectedResources[0]!);
+    if (order.invoiceId) formData.set("invoiceId", order.invoiceId);
     if (creditReason.trim()) formData.set("reason", creditReason.trim());
     convertFetcher.submit(formData, { method: "post" });
     setCreditReason("");
@@ -1774,10 +1809,16 @@ export default function SalesOrderPage() {
       const { downloadSalesOrdersDomPdfZipFromList } = await import(
         "../sales-order-dom-export.client"
       );
+      const invoiceIds = Object.fromEntries(
+        orders
+          .filter((row) => selectedResources.includes(row.id) && row.invoiceId)
+          .map((row) => [row.id, row.invoiceId]),
+      );
       const { count } = await downloadSalesOrdersDomPdfZipFromList({
         orderIds: selectedResources,
         templateId: activeTemplateId(),
         documentKind: activeDocumentKind,
+        invoiceIds,
         onProgress: (done, total) => {
           if (done === 0 || done === total) return;
           if (typeof shopify !== "undefined" && shopify.toast && done % 3 === 0) {
@@ -1804,6 +1845,7 @@ export default function SalesOrderPage() {
     activeDocumentKind,
     activeTemplateId,
     isBusy,
+    orders,
     runQuickDownload,
     selectedResources,
   ]);

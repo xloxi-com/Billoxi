@@ -4,7 +4,6 @@ import {
   type PlanCapability,
 } from "./plan-access";
 import type { PlanId } from "./plan-features";
-import { unauthenticated } from "./shopify.server";
 
 type BillingCheckApi = Parameters<typeof loadShopBillingState>[0];
 
@@ -13,6 +12,7 @@ export async function getShopPlanIdForShop(
   shop: string,
 ): Promise<PlanId | null> {
   try {
+    const { unauthenticated } = await import("./shopify.server");
     const ctx = await unauthenticated.admin(shop);
     const billing = (ctx as { billing?: BillingCheckApi }).billing;
     if (billing) {

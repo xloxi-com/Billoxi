@@ -7,6 +7,7 @@ import {
   resolveRefundTrigger,
 } from "../auto-credit-note.server";
 import { invalidateCurrentOrderViews } from "../webhook-order-invalidation.server";
+import { holdFinancialWebhookIfPaused } from "../financial-webhook-inbox.server";
 
 /**
  * When a refund is created and Advanced Credit Notes auto-refund flags are on,
@@ -33,6 +34,18 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   );
   const reason =
     trigger === "refund" ? "Full refund" : "Partial refund";
+
+  if (
+    await holdFinancialWebhookIfPaused({
+      request,
+      shop,
+      topic: topic || "refunds/create",
+      orderGid,
+      detail: trigger,
+    })
+  ) {
+    return new Response();
+  }
 
   try {
     const result = await maybeAutoCreateCreditNote(

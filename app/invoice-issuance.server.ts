@@ -16,8 +16,12 @@ import {
   loadInvoicesForOrder,
   markOrderInvoicedWithSnapshot,
 } from "./order-invoice-status.server";
-import { loadInvoiceById, pickCurrentInvoice } from "./invoice-lifecycle.server";
+import {
+  InvoiceLinkAmbiguousError,
+  resolveInvoiceLinkTarget,
+} from "./invoice-lifecycle.server";
 import { invalidateSalesOrdersCache } from "./sales-orders.server";
+import { withFinancialWrite } from "./financial-maintenance.server";
 import {
   adaptDocumentForCreditNote,
   type SalesOrderDocumentData,
@@ -71,7 +75,9 @@ export async function issueInvoiceFromCurrentSalesOrder(args: {
   const existingFlight = issuanceInFlight.get(key);
   if (existingFlight) return existingFlight;
 
-  const flight = issueInvoiceFromCurrentSalesOrderOnce(args).finally(() => {
+  const flight = withFinancialWrite(args.shop, "invoice-issuance", () =>
+    issueInvoiceFromCurrentSalesOrderOnce(args),
+  ).finally(() => {
     issuanceInFlight.delete(key);
   });
   issuanceInFlight.set(key, flight);
@@ -206,11 +212,16 @@ export async function loadIssuedInvoiceDocument(
   orderGid: string,
   options: { shop: string; bypassCache?: boolean; invoiceId?: string | null },
 ): Promise<SalesOrderDocumentData | null> {
-  const history = await loadInvoicesForOrder(options.shop, orderGid);
-  const requested = options.invoiceId
-    ? await loadInvoiceById(options.shop, options.invoiceId)
-    : pickCurrentInvoice(history);
-  if (options.invoiceId && (!requested || requested.orderGid !== orderGid)) {
+  const resolution = await resolveInvoiceLinkTarget(
+    options.shop,
+    orderGid,
+    options.invoiceId,
+  );
+  if (resolution.status === "ambiguous") {
+    throw new InvoiceLinkAmbiguousError(resolution.invoices);
+  }
+  const requested = resolution.status === "found" ? resolution.invoice : null;
+  if (options.invoiceId && !requested) {
     return null;
   }
   const snapshot = await loadInvoiceFinancialSnapshot(
@@ -255,10 +266,16 @@ export async function loadIssuedCreditNoteDocument(
   orderGid: string,
   options: { shop: string; invoiceId?: string | null },
 ): Promise<SalesOrderDocumentData | null> {
-  const invoiceMeta = options.invoiceId
-    ? await loadInvoiceById(options.shop, options.invoiceId)
-    : pickCurrentInvoice(await loadInvoicesForOrder(options.shop, orderGid));
-  if (options.invoiceId && (!invoiceMeta || invoiceMeta.orderGid !== orderGid)) {
+  const resolution = await resolveInvoiceLinkTarget(
+    options.shop,
+    orderGid,
+    options.invoiceId,
+  );
+  if (resolution.status === "ambiguous") {
+    throw new InvoiceLinkAmbiguousError(resolution.invoices);
+  }
+  const invoiceMeta = resolution.status === "found" ? resolution.invoice : null;
+  if (options.invoiceId && !invoiceMeta) {
     return null;
   }
   const credit = invoiceMeta?.id

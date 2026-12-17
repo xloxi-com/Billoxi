@@ -3,15 +3,16 @@ import { Prisma } from "@prisma/client";
 
 import prisma from "./db.server";
 import {
-  formatNumberSeriesValue,
   normalizeNumberSeriesEntry,
-  resolveNumberSeriesNextSequence,
-  widenStartingNumberPad,
   type NumberSeriesEntry,
 } from "./number-series";
 import { loadNumberSeriesEntryForShop, raiseNumberSeriesNextSequence } from "./shop-settings.server";
 import { withBoundedDatabaseRetry } from "./db-retry.server";
-import { reserveDocumentNumber } from "./transaction-number.server";
+import {
+  recordExistingDocumentNumber,
+  reserveDocumentNumber,
+} from "./transaction-number.server";
+import { withFinancialWrite } from "./financial-maintenance.server";
 
 type OrderGidRow = { orderGid: string };
 
@@ -68,30 +69,6 @@ async function getLastPackingSlipSequence(
   if (recovered == null) return visible;
   if (visible == null) return recovered;
   return Math.max(recovered, visible);
-}
-
-async function getMaxPackingSlipDigitWidth(
-  shop: string,
-  entry: NumberSeriesEntry,
-  lastSequence: number | null,
-): Promise<number> {
-  const rows = await prisma.$queryRaw<Array<{ documentNumber: string | null }>>`
-    SELECT "documentNumber"
-    FROM "OrderPackingSlipStatus"
-    WHERE shop = ${shop}
-      AND "documentNumber" IS NOT NULL
-  `;
-  let width = Math.max(
-    entry.startingNumber.replace(/\D/g, "").length,
-    String(lastSequence ?? 0).length,
-    1,
-  );
-  for (const row of rows) {
-    if (!row.documentNumber) continue;
-    const digits = row.documentNumber.replace(/\D/g, "");
-    if (digits.length > width) width = digits.length;
-  }
-  return width;
 }
 
 function isUniqueConflict(error: unknown): boolean {
@@ -320,60 +297,74 @@ export async function ensurePackingSlipDocumentNumbers(
     return aAt - bAt;
   });
 
+  const entry = packingSlipSeriesEntry(series);
+  for (const [gid, row] of meta) {
+    if (row.documentNumber && row.sequence != null) {
+      try {
+        const ids = await prisma.$queryRaw<Array<{ id: string }>>`
+          SELECT id
+          FROM "OrderPackingSlipStatus"
+          WHERE shop = ${shop}
+            AND "orderGid" = ${gid}
+          LIMIT 1
+        `;
+        if (!ids[0]?.id) continue;
+        await prisma.$transaction(async (tx) => {
+          await recordExistingDocumentNumber(tx, {
+            shop,
+            documentType: "packing-slip",
+            entry,
+            sequence: row.sequence!,
+            documentNumber: row.documentNumber!,
+            documentId: ids[0]!.id,
+            orderGid: gid,
+            lifecycleStatus: "issued",
+          });
+        });
+      } catch {
+        // Reservation backfill is additive; existing numbers stay unchanged.
+      }
+    }
+  }
   if (missing.length > 0) {
-    const entry = packingSlipSeriesEntry(series);
-    const last = await getLastPackingSlipSequence(shop);
-    const digitWidth = await getMaxPackingSlipDigitWidth(shop, entry, last);
-    let nextSequence = resolveNumberSeriesNextSequence(entry, last);
-    const paddedEntry = {
-      ...entry,
-      startingNumber: widenStartingNumberPad(entry.startingNumber, digitWidth),
-    };
-
-    for (const orderGid of missing) {
-      for (let attempt = 0; attempt < 8; attempt += 1) {
-        const sequence = nextSequence;
-        const documentNumber = formatNumberSeriesValue(paddedEntry, sequence);
-        try {
-          const updated = await prisma.$executeRaw`
-            UPDATE "OrderPackingSlipStatus"
-            SET
-              sequence = ${sequence},
-              "documentNumber" = ${documentNumber},
-              "updatedAt" = CURRENT_TIMESTAMP
-            WHERE shop = ${shop}
-              AND "orderGid" = ${orderGid}
-              AND "documentNumber" IS NULL
-          `;
-          if (Number(updated) > 0) {
-            numbers.set(orderGid, documentNumber);
-            nextSequence += 1;
-            break;
-          }
-
-          const existing = await prisma.$queryRaw<
-            Array<{ documentNumber: string | null }>
+    await withFinancialWrite(shop, "packing-slip-number-ensure", async () => {
+      for (const orderGid of missing) {
+        const assigned = await prisma.$transaction(async (tx) => {
+          const current = await tx.$queryRaw<
+            Array<{ id: string; documentNumber: string | null }>
           >`
-            SELECT "documentNumber"
+            SELECT id, "documentNumber"
             FROM "OrderPackingSlipStatus"
             WHERE shop = ${shop}
               AND "orderGid" = ${orderGid}
             LIMIT 1
+            FOR UPDATE
           `;
-          if (existing[0]?.documentNumber) {
-            numbers.set(orderGid, existing[0].documentNumber);
-          }
-          break;
-        } catch (error) {
-          if (isUniqueConflict(error)) {
-            nextSequence += 1;
-            continue;
-          }
-          throw error;
-        }
+          if (current[0]?.documentNumber) return current[0].documentNumber;
+          if (!current[0]) return null;
+          const reserved = await reserveDocumentNumber(tx, {
+            shop,
+            documentType: "packing-slip",
+            entry,
+            documentId: current[0].id,
+            orderGid,
+            lifecycleStatus: "issued",
+          });
+          await tx.$executeRaw`
+            UPDATE "OrderPackingSlipStatus"
+            SET
+              sequence = ${reserved.sequence},
+              "documentNumber" = ${reserved.documentNumber},
+              "updatedAt" = CURRENT_TIMESTAMP
+            WHERE shop = ${shop}
+              AND id = ${current[0].id}
+              AND "documentNumber" IS NULL
+          `;
+          return reserved.documentNumber;
+        });
+        if (assigned) numbers.set(orderGid, assigned);
       }
-    }
-    await raiseNumberSeriesNextSequence(shop, "packing-slip", nextSequence);
+    });
   }
 
   return numbers;
@@ -381,6 +372,12 @@ export async function ensurePackingSlipDocumentNumbers(
 
 /** Mark a Shopify order as packing-slip converted and assign PS- number. */
 export async function markOrderPackingSlip(shop: string, orderGid: string) {
+  return withFinancialWrite(shop, "packing-slip-create", () =>
+    markOrderPackingSlipUnlocked(shop, orderGid),
+  );
+}
+
+async function markOrderPackingSlipUnlocked(shop: string, orderGid: string) {
   const series = await loadNumberSeriesEntryForShop(shop, "packing-slip");
 
   const existing = await prisma.$queryRaw<
@@ -515,6 +512,15 @@ export async function markOrderPackingSlip(shop: string, orderGid: string) {
 
 /** Remove packing-slip marks for the given orders. */
 export async function unmarkOrdersPackingSlip(
+  shop: string,
+  orderGids: string[],
+): Promise<number> {
+  return withFinancialWrite(shop, "packing-slip-delete", () =>
+    unmarkOrdersPackingSlipUnlocked(shop, orderGids),
+  );
+}
+
+async function unmarkOrdersPackingSlipUnlocked(
   shop: string,
   orderGids: string[],
 ): Promise<number> {

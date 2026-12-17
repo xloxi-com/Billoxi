@@ -154,6 +154,7 @@ async function fetchExportPayload(
     | "credit-note"
     | "packing-slip"
     | "return" = "sales-order",
+  invoiceId?: string | null,
 ): Promise<ExportPayload> {
   const numericId = toNumericOrderId(orderId);
   const params = new URLSearchParams({
@@ -164,6 +165,12 @@ async function fetchExportPayload(
   if (cachedExportLogoDataUrl) {
     params.set("omitLogo", "1");
   }
+  const resolvedInvoiceId =
+    invoiceId ||
+    (typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("invoiceId")
+      : null);
+  if (resolvedInvoiceId) params.set("invoiceId", resolvedInvoiceId);
   const response = await fetch(
     `/app/sales-order/export/${encodeURIComponent(numericId)}?${params}`,
   );
@@ -282,8 +289,14 @@ async function withOffscreenPaper<T>(
     | "packing-slip"
     | "return",
   run: (paper: HTMLDivElement, payload: ExportPayload) => Promise<T>,
+  invoiceId?: string | null,
 ): Promise<T> {
-  const payload = await fetchExportPayload(orderId, templateId, documentKind);
+  const payload = await fetchExportPayload(
+    orderId,
+    templateId,
+    documentKind,
+    invoiceId,
+  );
   return withOffscreenPaperPayload(payload, documentKind, run);
 }
 
@@ -421,6 +434,7 @@ export async function downloadSalesOrdersDomPdfZipFromList(args: {
   orderIds: string[];
   templateId: string;
   documentKind?: DocumentKind;
+  invoiceIds?: Record<string, string>;
   onProgress?: (done: number, total: number) => void;
 }): Promise<{ count: number; fileName: string }> {
   const documentKind = args.documentKind ?? "sales-order";
@@ -450,12 +464,18 @@ export async function downloadSalesOrdersDomPdfZipFromList(args: {
     firstId!,
     args.templateId,
     documentKind,
+    args.invoiceIds?.[firstId!],
   );
   args.onProgress?.(0, total);
   const restPayloads =
     restIds.length > 0
       ? await mapPool(restIds, 8, (orderId) =>
-          fetchExportPayload(orderId, args.templateId, documentKind),
+          fetchExportPayload(
+            orderId,
+            args.templateId,
+            documentKind,
+            args.invoiceIds?.[orderId],
+          ),
         )
       : [];
   const payloads = [firstPayload, ...restPayloads];
@@ -567,6 +587,7 @@ export async function buildSalesOrderDomPdfBlobFromList(args: {
   orderId: string;
   templateId: string;
   documentKind?: DocumentKind;
+  invoiceId?: string | null;
 }): Promise<{ blob: Blob; fileName: string }> {
   const documentKind = args.documentKind ?? "sales-order";
   return withOffscreenPaper(
@@ -574,6 +595,7 @@ export async function buildSalesOrderDomPdfBlobFromList(args: {
     args.templateId,
     documentKind,
     (paper, payload) => buildDomPdfBlobFromPaper(paper, payload, documentKind),
+    args.invoiceId,
   );
 }
 
@@ -581,6 +603,7 @@ export async function downloadSalesOrderDomPdfFromList(args: {
   orderId: string;
   templateId: string;
   documentKind?: DocumentKind;
+  invoiceId?: string | null;
 }) {
   const documentKind = args.documentKind ?? "sales-order";
   const quota = await ensureOrderQuotaAllows(args.orderId);
@@ -598,6 +621,7 @@ export async function downloadSalesOrderDomPdfFromList(args: {
       triggerBlobDownload(blob, fileName);
       recordExportActivity("downloaded", payload, documentKind);
     },
+    args.invoiceId,
   );
 }
 
@@ -605,6 +629,7 @@ export async function printSalesOrderDomPdfFromList(args: {
   orderId: string;
   templateId: string;
   documentKind?: DocumentKind;
+  invoiceId?: string | null;
 }) {
   const documentKind = args.documentKind ?? "sales-order";
   const quota = await ensureOrderQuotaAllows(args.orderId);
@@ -624,6 +649,7 @@ export async function printSalesOrderDomPdfFromList(args: {
       });
       recordExportActivity("printed", payload, documentKind);
     },
+    args.invoiceId,
   );
 }
 

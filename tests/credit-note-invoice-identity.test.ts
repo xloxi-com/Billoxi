@@ -120,7 +120,8 @@ describe("credit note invoice identity", () => {
     assert.match(lifecycle, /invoiceIsFullyCredited/);
     assert.match(lifecycle, /AND id = \$\{invoiceId\}/);
     assert.match(issuance, /loadIssuedCreditNoteDocument/);
-    assert.match(issuance, /pickCurrentInvoice/);
+    assert.match(issuance, /resolveInvoiceLinkTarget/);
+    assert.doesNotMatch(issuance, /pickCurrentInvoice/);
     assert.match(detail, /getCreditNoteMetaByInvoiceId/);
     assert.match(status, /AND "invoiceId" = \$\{invoice.id\}/);
     assert.match(status, /row.invoiceId !== currentInvoiceId/);

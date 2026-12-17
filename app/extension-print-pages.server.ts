@@ -14,13 +14,15 @@ import {
 } from "./sales-order-document.server";
 import { loadIssuedInvoiceDocument } from "./invoice-issuance.server";
 import {
+  InvoiceLinkAmbiguousError,
+  loadInvoiceById,
+  resolveInvoiceLinkTarget,
+} from "./invoice-lifecycle.server";
+import {
   getSalesOrderDocumentDetails,
   getSalesOrderDocumentNumbersByOrderGids,
 } from "./sales-order-number.server";
-import {
-  ensureInvoiceDocumentNumbers,
-  getInvoicedMetaByOrderGids,
-} from "./order-invoice-status.server";
+import { ensureInvoiceDocumentNumbers } from "./order-invoice-status.server";
 import {
   ensurePackingSlipDocumentNumbers,
   getPackingSlipMetaByOrderGids,
@@ -104,6 +106,7 @@ async function loadInvoicePrintPage(args: {
   admin: AdminClient;
   shop: string;
   orderId: string;
+  invoiceId?: string | null;
 }): Promise<PrintDocumentPayload> {
   const orderGid = toOrderGid(args.orderId);
   const [shopSelectedInvoiceTemplateId, shopSelectedSalesOrderTemplateId] =
@@ -115,13 +118,35 @@ async function loadInvoicePrintPage(args: {
   const salesOrderTemplateId = resolveSalesOrderTemplateId(
     shopSelectedSalesOrderTemplateId,
   );
-  const [order, template, invoiceMeta] = await Promise.all([
-    loadIssuedInvoiceDocument(args.admin, orderGid, { shop: args.shop }),
-    loadDocumentTemplateSettings(args.shop, "invoice", templateId, args.admin),
-    getInvoicedMetaByOrderGids(args.shop, [orderGid]),
-  ]);
+  let order;
+  let template;
+  try {
+    [order, template] = await Promise.all([
+      loadIssuedInvoiceDocument(args.admin, orderGid, {
+        shop: args.shop,
+        invoiceId: args.invoiceId,
+      }),
+      loadDocumentTemplateSettings(args.shop, "invoice", templateId, args.admin),
+    ]);
+  } catch (error) {
+    if (error instanceof InvoiceLinkAmbiguousError) {
+      throw new Error(error.message);
+    }
+    throw error;
+  }
   if (!order) throw new Error("Order not found.");
-  const currentMeta = invoiceMeta.get(order.id);
+  const resolution = await resolveInvoiceLinkTarget(
+    args.shop,
+    orderGid,
+    args.invoiceId,
+  );
+  if (resolution.status === "ambiguous") {
+    throw new Error("This order has more than one invoice. Choose the invoice to open.");
+  }
+  const currentMeta =
+    resolution.status === "found"
+      ? await loadInvoiceById(args.shop, resolution.invoice.id)
+      : null;
   if (!currentMeta) throw new Error("Invoice not found for this order");
 
   const [ensured, soNumbers] = await Promise.all([
@@ -216,6 +241,7 @@ export async function buildExtensionPrintPages(args: {
   admin: AdminClient;
   shop: string;
   orderId: string;
+  invoiceId?: string | null;
   documentKinds: Array<"sales-order" | "invoice" | "packing-slip" | string>;
 }): Promise<PrintDocumentPayload[]> {
   const pages: PrintDocumentPayload[] = [];
@@ -236,6 +262,7 @@ export async function buildExtensionPrintPages(args: {
           admin: args.admin,
           shop: args.shop,
           orderId: args.orderId,
+          invoiceId: args.invoiceId,
         }),
       );
       continue;

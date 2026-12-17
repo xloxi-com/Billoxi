@@ -36,15 +36,12 @@ export async function loadInvoiceFinancialSnapshot(
           FROM "OrderInvoiceStatus"
           WHERE shop = ${shop}
             AND "orderGid" = ${orderGid}
-          ORDER BY
-            CASE WHEN "archivedAt" IS NULL THEN 0 ELSE 1 END,
-            CASE
-              WHEN "voidedAt" IS NULL
-                AND COALESCE("lifecycleStatus", 'issued') = 'issued'
-              THEN 0
-              ELSE 1
-            END,
-            "invoicedAt" ASC
+            AND (
+              SELECT COUNT(*)
+              FROM "OrderInvoiceStatus" AS invoice_count
+              WHERE invoice_count.shop = ${shop}
+                AND invoice_count."orderGid" = ${orderGid}
+            ) = 1
           LIMIT 1
         `;
     const snapshot = parseInvoiceFinancialSnapshot(rows[0]?.financialSnapshot);

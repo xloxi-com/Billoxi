@@ -88,7 +88,8 @@ describe("invoice lifecycle and continuous numbering fixtures", () => {
     const webhook = readFileSync("app/routes/webhooks.orders.paid.tsx", "utf8");
     const convert = readFileSync("app/routes/app.sales-order.$orderId.tsx", "utf8");
     assert.match(issuance, /allowReplacement/);
-    assert.match(issuance, /pickCurrentInvoice/);
+    assert.match(issuance, /resolveInvoiceLinkTarget/);
+    assert.doesNotMatch(issuance, /pickCurrentInvoice/);
     assert.doesNotMatch(webhook, /allowReplacement:\s*true/);
     assert.match(convert, /allowReplacement: true/);
   });

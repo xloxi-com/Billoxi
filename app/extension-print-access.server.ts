@@ -7,6 +7,7 @@ export type ExtensionPrintAccess = {
   orderId: string;
   documents: string;
   autoprint: boolean;
+  invoiceId?: string | null;
   exp: number;
 };
 
@@ -29,6 +30,7 @@ export function createExtensionPrintAccessToken(args: {
   orderId: string;
   documents: string[];
   autoprint?: boolean;
+  invoiceId?: string | null;
   now?: number;
 }): string {
   if (!apiSecret()) {
@@ -39,6 +41,7 @@ export function createExtensionPrintAccessToken(args: {
     orderId: args.orderId,
     documents: args.documents.join(","),
     autoprint: args.autoprint === true,
+    invoiceId: args.invoiceId || null,
     exp: (args.now ?? Date.now()) + PRINT_TOKEN_TTL_MS,
   };
   const encoded = encodePayload(payload);

@@ -3,10 +3,8 @@ import { Prisma } from "@prisma/client";
 
 import prisma from "./db.server";
 import {
-  formatNumberSeriesValue,
   normalizeNumberSeriesEntry,
   parseNumberSeriesDigits,
-  resolveNumberSeriesNextSequence,
   widenStartingNumberPad,
   type NumberSeriesEntry,
 } from "./number-series";
@@ -24,8 +22,10 @@ import {
 import {
   peekNextDocumentNumber,
   persistRecoveredDocumentFloor,
+  recordExistingDocumentNumber,
   reserveDocumentNumber,
 } from "./transaction-number.server";
+import { withFinancialWrite } from "./financial-maintenance.server";
 import {
   RetryableDatabaseError,
   isRetryableDatabaseError,
@@ -403,41 +403,35 @@ export async function ensureInvoiceDocumentNumbers(
     return aAt - bAt;
   });
 
-  // Resolve next sequence once, then assign locally — avoids N full-table scans.
+  const entry = invoiceSeriesEntry(series);
+  for (const [gid, row] of meta) {
+    if (row.documentNumber && row.sequence != null && row.id) {
+      try {
+        await prisma.$transaction(async (tx) => {
+          await recordExistingDocumentNumber(tx, {
+            shop,
+            documentType: "invoice",
+            entry,
+            sequence: row.sequence!,
+            documentNumber: row.documentNumber!,
+            documentId: row.id,
+            orderGid: gid,
+            lifecycleStatus: row.voidedAt ? "voided" : "issued",
+          });
+        });
+      } catch {
+        // Reservation backfill is additive; existing numbers stay unchanged.
+      }
+    }
+  }
+
   if (missing.length > 0) {
-    const entry = invoiceSeriesEntry(series);
-    const last = await getLastInvoiceSequence(shop, entry);
-    const digitWidth = await getMaxInvoiceDigitWidth(shop, entry, last);
-    let nextSequence = resolveNumberSeriesNextSequence(entry, last);
-    const paddedEntry = {
-      ...entry,
-      startingNumber: widenStartingNumberPad(entry.startingNumber, digitWidth),
-    };
-
-    for (const orderGid of missing) {
-      for (let attempt = 0; attempt < 8; attempt += 1) {
-        const sequence = nextSequence;
-        const documentNumber = formatNumberSeriesValue(paddedEntry, sequence);
-        try {
-          const invoiceId = meta.get(orderGid)?.id;
-          if (!invoiceId) break;
-          const updated = await prisma.$executeRaw`
-            UPDATE "OrderInvoiceStatus"
-            SET
-              sequence = ${sequence},
-              "documentNumber" = ${documentNumber},
-              "updatedAt" = CURRENT_TIMESTAMP
-            WHERE shop = ${shop}
-              AND id = ${invoiceId}
-              AND "documentNumber" IS NULL
-          `;
-          if (Number(updated) > 0) {
-            numbers.set(orderGid, documentNumber);
-            nextSequence += 1;
-            break;
-          }
-
-          const existing = await prisma.$queryRaw<
+    await withFinancialWrite(shop, "invoice-number-ensure", async () => {
+      for (const orderGid of missing) {
+        const invoiceId = meta.get(orderGid)?.id;
+        if (!invoiceId) continue;
+        const assigned = await prisma.$transaction(async (tx) => {
+          const current = await tx.$queryRaw<
             Array<{ documentNumber: string | null }>
           >`
             SELECT "documentNumber"
@@ -445,29 +439,32 @@ export async function ensureInvoiceDocumentNumbers(
             WHERE shop = ${shop}
               AND id = ${invoiceId}
             LIMIT 1
+            FOR UPDATE
           `;
-          if (existing[0]?.documentNumber) {
-            numbers.set(orderGid, existing[0].documentNumber);
-          }
-          break;
-        } catch (error) {
-          const isUnique =
-            (error instanceof Prisma.PrismaClientKnownRequestError &&
-              error.code === "P2002") ||
-            (typeof error === "object" &&
-              error &&
-              "code" in error &&
-              (error as { code?: string }).code === "23505");
-          if (isUnique) {
-            nextSequence += 1;
-            continue;
-          }
-          throw error;
-        }
+          if (current[0]?.documentNumber) return current[0].documentNumber;
+          const reserved = await reserveDocumentNumber(tx, {
+            shop,
+            documentType: "invoice",
+            entry,
+            documentId: invoiceId,
+            orderGid,
+            lifecycleStatus: "issued",
+          });
+          await tx.$executeRaw`
+            UPDATE "OrderInvoiceStatus"
+            SET
+              sequence = ${reserved.sequence},
+              "documentNumber" = ${reserved.documentNumber},
+              "updatedAt" = CURRENT_TIMESTAMP
+            WHERE shop = ${shop}
+              AND id = ${invoiceId}
+              AND "documentNumber" IS NULL
+          `;
+          return reserved.documentNumber;
+        });
+        if (assigned) numbers.set(orderGid, assigned);
       }
-    }
-    await raiseNumberSeriesNextSequence(shop, "invoice", nextSequence);
-    await persistInvoiceNumberHighWater(shop, nextSequence - 1);
+    });
   }
 
   return numbers;
@@ -475,6 +472,12 @@ export async function ensureInvoiceDocumentNumbers(
 
 /** Mark a Shopify order as invoiced and assign an INV- document number. */
 export async function markOrderInvoiced(shop: string, orderGid: string) {
+  return withFinancialWrite(shop, "invoice-create", () =>
+    markOrderInvoicedUnlocked(shop, orderGid),
+  );
+}
+
+async function markOrderInvoicedUnlocked(shop: string, orderGid: string) {
   const series = invoiceSeriesEntry(
     await loadNumberSeriesEntryForShop(shop, "invoice"),
   );
@@ -581,6 +584,23 @@ function isUniqueViolation(error: unknown) {
  * database transaction. Existing invoice numbers and snapshots are preserved.
  */
 export async function markOrderInvoicedWithSnapshot(
+  shop: string,
+  orderGid: string,
+  snapshot: {
+    shop: string;
+    orderGid: string;
+  },
+  options?: {
+    allowReplacement?: boolean;
+    correctionReason?: string;
+  },
+): Promise<string> {
+  return withFinancialWrite(shop, "invoice-create", () =>
+    markOrderInvoicedWithSnapshotUnlocked(shop, orderGid, snapshot, options),
+  );
+}
+
+async function markOrderInvoicedWithSnapshotUnlocked(
   shop: string,
   orderGid: string,
   snapshot: {
@@ -778,6 +798,12 @@ export async function clearAllOrderInvoiceStatuses() {
 
 /** Archive issued invoices. Drafts are deleted separately. Numbers are never reused. */
 export async function unmarkOrdersInvoiced(shop: string, orderGids: string[]) {
+  return withFinancialWrite(shop, "invoice-archive", () =>
+    unmarkOrdersInvoicedUnlocked(shop, orderGids),
+  );
+}
+
+async function unmarkOrdersInvoicedUnlocked(shop: string, orderGids: string[]) {
   const gids = orderGids.map((gid) => gid.trim()).filter(Boolean);
   if (gids.length === 0) return 0;
   const results = await archiveInvoicesForOrders(shop, gids);
@@ -792,14 +818,22 @@ export async function unmarkOrdersInvoicedDetailed(
   shop: string,
   orderGids: string[],
 ) {
-  return archiveInvoicesForOrders(
-    shop,
-    orderGids.map((gid) => gid.trim()).filter(Boolean),
+  return withFinancialWrite(shop, "invoice-archive", () =>
+    archiveInvoicesForOrders(
+      shop,
+      orderGids.map((gid) => gid.trim()).filter(Boolean),
+    ),
   );
 }
 
 /** Soft-void invoices (keeps history and number). */
 export async function voidOrdersInvoice(shop: string, orderGids: string[]) {
+  return withFinancialWrite(shop, "invoice-void", () =>
+    voidOrdersInvoiceUnlocked(shop, orderGids),
+  );
+}
+
+async function voidOrdersInvoiceUnlocked(shop: string, orderGids: string[]) {
   const gids = orderGids.map((gid) => gid.trim()).filter(Boolean);
   if (gids.length === 0) return 0;
 

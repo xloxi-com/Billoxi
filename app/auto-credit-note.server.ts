@@ -4,11 +4,15 @@ import {
   getInvoicedOrderGids,
 } from "./order-invoice-status.server";
 import {
+  getCreditNoteMetaByInvoiceId,
   getCreditNoteOrderGids,
   markOrderCreditNote,
 } from "./order-credit-note-status.server";
+import {
+  loadInvoicesForOrder,
+  pickCurrentInvoice,
+} from "./invoice-lifecycle.server";
 import { invalidateSalesOrdersCache } from "./sales-orders.server";
-import { unauthenticated } from "./shopify.server";
 import { shopHasCapability } from "./plan-access.server";
 
 export type AutoCreditNoteTrigger =
@@ -54,12 +58,30 @@ export async function maybeAutoCreateCreditNote(
     return { created: false, skipped: "no-invoice" };
   }
 
+  const invoices = await loadInvoicesForOrder(shop, orderGid);
+  const currentInvoice = pickCurrentInvoice(
+    invoices.filter((row) => !row.archivedAt),
+  );
+  if (!currentInvoice) {
+    return { created: false, skipped: "no-invoice" };
+  }
+
+  const existingForInvoice = await getCreditNoteMetaByInvoiceId(
+    shop,
+    currentInvoice.id,
+  );
   const existing = await getCreditNoteOrderGids(shop, [orderGid]);
-  if (existing.has(orderGid) && trigger !== "partial-refund") {
+  if (
+    (existingForInvoice || (invoices.length <= 1 && existing.has(orderGid))) &&
+    trigger !== "partial-refund"
+  ) {
     return { created: false, skipped: "already-exists" };
   }
 
-  const documentNumber = await markOrderCreditNote(shop, orderGid, { reason });
+  const documentNumber = await markOrderCreditNote(shop, orderGid, {
+    reason,
+    invoiceId: currentInvoice.id,
+  });
   invalidateSalesOrdersCache(shop);
   return { created: true, documentNumber };
 }
@@ -364,6 +386,7 @@ export async function resolveRefundTrigger(
   let client = admin ?? null;
   if (!client) {
     try {
+      const { unauthenticated } = await import("./shopify.server");
       const ctx = await unauthenticated.admin(shop);
       client = ctx.admin;
     } catch {

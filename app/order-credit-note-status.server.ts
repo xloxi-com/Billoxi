@@ -3,11 +3,8 @@ import { Prisma } from "@prisma/client";
 
 import prisma from "./db.server";
 import {
-  formatNumberSeriesValue,
   normalizeNumberSeriesEntry,
   parseNumberSeriesDigits,
-  resolveNumberSeriesNextSequence,
-  widenStartingNumberPad,
   type NumberSeriesEntry,
 } from "./number-series";
 import { loadNumberSeriesEntryForShop, raiseNumberSeriesNextSequence } from "./shop-settings.server";
@@ -20,7 +17,11 @@ import {
 import { loadInvoiceFinancialSnapshot } from "./invoice-snapshot.server";
 import { addMoney, moneyGreaterThan, subtractMoney } from "./money";
 import { withBoundedDatabaseRetry } from "./db-retry.server";
-import { reserveDocumentNumber } from "./transaction-number.server";
+import {
+  recordExistingDocumentNumber,
+  reserveDocumentNumber,
+} from "./transaction-number.server";
+import { withFinancialWrite } from "./financial-maintenance.server";
 
 type OrderGidRow = { orderGid: string };
 
@@ -372,44 +373,35 @@ export async function ensureCreditNoteDocumentNumbers(
     return aAt - bAt;
   });
 
+  const entry = creditNoteSeriesEntry(series);
+  for (const [gid, row] of meta) {
+    if (row.documentNumber && row.sequence != null && row.id) {
+      try {
+        await prisma.$transaction(async (tx) => {
+          await recordExistingDocumentNumber(tx, {
+            shop,
+            documentType: "credit-note",
+            entry,
+            sequence: row.sequence!,
+            documentNumber: row.documentNumber!,
+            documentId: row.id,
+            orderGid: gid,
+            lifecycleStatus: row.voidedAt ? "voided" : "issued",
+          });
+        });
+      } catch {
+        // Reservation backfill is additive; existing numbers stay unchanged.
+      }
+    }
+  }
+
   if (missing.length > 0) {
-    const entry = creditNoteSeriesEntry(series);
-    const last = await getLastCreditNoteSequence(shop);
-    const digitWidth = Math.max(
-      entry.startingNumber.replace(/\D/g, "").length,
-      last != null ? String(last).length : 1,
-      1,
-    );
-    let nextSequence = resolveNumberSeriesNextSequence(entry, last);
-    const paddedEntry = {
-      ...entry,
-      startingNumber: widenStartingNumberPad(entry.startingNumber, digitWidth),
-    };
-
-    for (const orderGid of missing) {
-      for (let attempt = 0; attempt < 8; attempt += 1) {
-        const sequence = nextSequence;
-        const documentNumber = formatNumberSeriesValue(paddedEntry, sequence);
-        try {
-          const creditNoteId = meta.get(orderGid)?.id;
-          if (!creditNoteId) break;
-          const updated = await prisma.$executeRaw`
-            UPDATE "OrderCreditNoteStatus"
-            SET
-              sequence = ${sequence},
-              "documentNumber" = ${documentNumber},
-              "updatedAt" = CURRENT_TIMESTAMP
-            WHERE shop = ${shop}
-              AND id = ${creditNoteId}
-              AND "documentNumber" IS NULL
-          `;
-          if (Number(updated) > 0) {
-            numbers.set(orderGid, documentNumber);
-            nextSequence += 1;
-            break;
-          }
-
-          const existing = await prisma.$queryRaw<
+    await withFinancialWrite(shop, "credit-note-number-ensure", async () => {
+      for (const orderGid of missing) {
+        const creditNoteId = meta.get(orderGid)?.id;
+        if (!creditNoteId) continue;
+        const assigned = await prisma.$transaction(async (tx) => {
+          const current = await tx.$queryRaw<
             Array<{ documentNumber: string | null }>
           >`
             SELECT "documentNumber"
@@ -417,28 +409,32 @@ export async function ensureCreditNoteDocumentNumbers(
             WHERE shop = ${shop}
               AND id = ${creditNoteId}
             LIMIT 1
+            FOR UPDATE
           `;
-          if (existing[0]?.documentNumber) {
-            numbers.set(orderGid, existing[0].documentNumber);
-          }
-          break;
-        } catch (error) {
-          const isUnique =
-            (error instanceof Prisma.PrismaClientKnownRequestError &&
-              error.code === "P2002") ||
-            (typeof error === "object" &&
-              error &&
-              "code" in error &&
-              (error as { code?: string }).code === "23505");
-          if (isUnique) {
-            nextSequence += 1;
-            continue;
-          }
-          throw error;
-        }
+          if (current[0]?.documentNumber) return current[0].documentNumber;
+          const reserved = await reserveDocumentNumber(tx, {
+            shop,
+            documentType: "credit-note",
+            entry,
+            documentId: creditNoteId,
+            orderGid,
+            lifecycleStatus: "issued",
+          });
+          await tx.$executeRaw`
+            UPDATE "OrderCreditNoteStatus"
+            SET
+              sequence = ${reserved.sequence},
+              "documentNumber" = ${reserved.documentNumber},
+              "updatedAt" = CURRENT_TIMESTAMP
+            WHERE shop = ${shop}
+              AND id = ${creditNoteId}
+              AND "documentNumber" IS NULL
+          `;
+          return reserved.documentNumber;
+        });
+        if (assigned) numbers.set(orderGid, assigned);
       }
-    }
-    await raiseNumberSeriesNextSequence(shop, "credit-note", nextSequence);
+    });
   }
 
   return numbers;
@@ -463,7 +459,12 @@ async function resolveCreditNoteInvoice(
     return invoice;
   }
   const invoices = await loadInvoicesForOrder(shop, orderGid);
-  const current = pickCurrentInvoice(invoices);
+  if (invoices.length > 1) {
+    throw new Error(
+      "Choose the exact invoice before creating a credit note.",
+    );
+  }
+  const current = invoices[0] ?? pickCurrentInvoice(invoices);
   if (!current) {
     throw new Error("Create an invoice for this order before a credit note");
   }
@@ -517,6 +518,16 @@ export async function getCreditNoteMetaByInvoiceId(
 
 /** Create a credit note against a specific invoice identity. */
 export async function markOrderCreditNote(
+  shop: string,
+  orderGid: string,
+  input: MarkCreditNoteInput = {},
+) {
+  return withFinancialWrite(shop, "credit-note-create", () =>
+    markOrderCreditNoteUnlocked(shop, orderGid, input),
+  );
+}
+
+async function markOrderCreditNoteUnlocked(
   shop: string,
   orderGid: string,
   input: MarkCreditNoteInput = {},
@@ -741,6 +752,12 @@ export async function updateCreditNoteDocumentDetails(
 
 /** Soft-void credit notes for the current invoice of each order. */
 export async function voidOrdersCreditNote(shop: string, orderGids: string[]) {
+  return withFinancialWrite(shop, "credit-note-void", () =>
+    voidOrdersCreditNoteUnlocked(shop, orderGids),
+  );
+}
+
+async function voidOrdersCreditNoteUnlocked(shop: string, orderGids: string[]) {
   const gids = orderGids.map((gid) => gid.trim()).filter(Boolean);
   if (gids.length === 0) return 0;
 
@@ -762,6 +779,15 @@ export async function voidOrdersCreditNote(shop: string, orderGids: string[]) {
 
 /** Remove credit notes for the current invoice of each order. */
 export async function unmarkOrdersCreditNote(
+  shop: string,
+  orderGids: string[],
+) {
+  return withFinancialWrite(shop, "credit-note-delete", () =>
+    unmarkOrdersCreditNoteUnlocked(shop, orderGids),
+  );
+}
+
+async function unmarkOrdersCreditNoteUnlocked(
   shop: string,
   orderGids: string[],
 ) {

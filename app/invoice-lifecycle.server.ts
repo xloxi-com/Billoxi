@@ -1,5 +1,6 @@
 import prisma from "./db.server";
 import { markReservationLifecycle } from "./transaction-number.server";
+import { withFinancialWrite } from "./financial-maintenance.server";
 
 export type InvoiceLifecycleRow = {
   id: string;
@@ -123,6 +124,38 @@ export function pickInvoiceForLegacyLink(
   return rows[0] ?? null;
 }
 
+export type InvoiceLinkResolution =
+  | { status: "found"; invoice: InvoiceLifecycleRow }
+  | { status: "missing" }
+  | { status: "ambiguous"; invoices: InvoiceLifecycleRow[] };
+
+export class InvoiceLinkAmbiguousError extends Error {
+  invoices: InvoiceLifecycleRow[];
+  constructor(invoices: InvoiceLifecycleRow[]) {
+    super("This order has more than one invoice. Choose the invoice to open.");
+    this.name = "InvoiceLinkAmbiguousError";
+    this.invoices = invoices;
+  }
+}
+
+export async function resolveInvoiceLinkTarget(
+  shop: string,
+  orderGid: string,
+  invoiceId?: string | null,
+): Promise<InvoiceLinkResolution> {
+  if (invoiceId) {
+    const invoice = await loadInvoiceById(shop, invoiceId);
+    if (!invoice || invoice.orderGid !== orderGid) {
+      return { status: "missing" };
+    }
+    return { status: "found", invoice };
+  }
+  const invoices = await loadInvoicesForOrder(shop, orderGid);
+  if (invoices.length === 0) return { status: "missing" };
+  if (invoices.length === 1) return { status: "found", invoice: invoices[0]! };
+  return { status: "ambiguous", invoices };
+}
+
 export async function invoiceHasCreditNote(
   shop: string,
   invoiceId: string,
@@ -211,6 +244,15 @@ export async function archiveInvoicesForOrders(
   shop: string,
   orderGids: string[],
 ): Promise<InvoiceActionResult[]> {
+  return withFinancialWrite(shop, "invoice-archive", () =>
+    archiveInvoicesForOrdersUnlocked(shop, orderGids),
+  );
+}
+
+async function archiveInvoicesForOrdersUnlocked(
+  shop: string,
+  orderGids: string[],
+): Promise<InvoiceActionResult[]> {
   const results: InvoiceActionResult[] = [];
   for (const orderGid of orderGids) {
     const rows = await loadInvoicesForOrder(shop, orderGid);
@@ -254,6 +296,15 @@ export async function archiveInvoicesForOrders(
 }
 
 export async function restoreArchivedInvoices(
+  shop: string,
+  invoiceIds: string[],
+): Promise<InvoiceActionResult[]> {
+  return withFinancialWrite(shop, "invoice-restore", () =>
+    restoreArchivedInvoicesUnlocked(shop, invoiceIds),
+  );
+}
+
+async function restoreArchivedInvoicesUnlocked(
   shop: string,
   invoiceIds: string[],
 ): Promise<InvoiceActionResult[]> {

@@ -87,7 +87,11 @@ import {
   loadIssuedCreditNoteDocument,
   loadIssuedInvoiceDocument,
 } from "../invoice-issuance.server";
-import { loadInvoiceById } from "../invoice-lifecycle.server";
+import {
+  InvoiceLinkAmbiguousError,
+  loadInvoiceById,
+  loadInvoicesForOrder,
+} from "../invoice-lifecycle.server";
 import {
   loadInvoiceSettingsForShop,
   loadNumberSeriesEntryForShop,
@@ -323,13 +327,14 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     isInvoice || isCreditNote || isPackingSlip || isReturn || isDraft;
   const url = new URL(request.url);
   const bypassCache = url.searchParams.get("fresh") === "1";
+  const requestedInvoiceId = url.searchParams.get("invoiceId");
 
   const orderGid = isDraft
     ? toDraftOrderGid(decodeURIComponent(orderId))
     : toOrderGid(decodeURIComponent(orderId));
 
   // Kick off Shopify order fetch immediately — don't wait on template/SMTP lookups.
-  const orderPromise = isDraft
+  const orderPromise = (isDraft
     ? fetchDraftOrderDocument(admin, orderGid, {
         shop: session.shop,
         bypassCache,
@@ -338,12 +343,12 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       ? loadIssuedInvoiceDocument(admin, orderGid, {
           shop: session.shop,
           bypassCache,
-          invoiceId: url.searchParams.get("invoiceId"),
+          invoiceId: requestedInvoiceId,
         })
       : isCreditNote
       ? loadIssuedCreditNoteDocument(admin, orderGid, {
           shop: session.shop,
-          invoiceId: url.searchParams.get("invoiceId"),
+          invoiceId: requestedInvoiceId,
         })
       : fetchSalesOrderDocument(admin, orderGid, {
         asCreditNote: isCreditNote,
@@ -351,7 +356,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
         shop: session.shop,
         bypassCache: bypassCache || documentMode === "sales-order",
         dataPolicy: resolveDocumentDataPolicy(documentMode),
-      });
+      })).then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  );
 
   const [selectedMap, smtpSettings, planId] = await Promise.all([
     loadSelectedTemplatesForShop(session.shop),
@@ -462,10 +470,28 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       ])
     : null;
 
-  const [order, template] = await Promise.all([
+  const [orderResult, template] = await Promise.all([
     orderPromise,
     templatePromise,
   ]);
+  if (!orderResult.ok) {
+    if (orderResult.error instanceof InvoiceLinkAmbiguousError) {
+      return {
+        invoiceSelection: orderResult.error.invoices.map((invoice) => ({
+          id: invoice.id,
+          documentNumber: invoice.documentNumber,
+          invoicedAt: invoice.invoicedAt.toISOString(),
+          voided: Boolean(invoice.voidedAt),
+          archived: Boolean(invoice.archivedAt),
+          lifecycleStatus: invoice.lifecycleStatus,
+        })),
+        documentMode,
+        orderId: decodeURIComponent(orderId),
+      };
+    }
+    throw orderResult.error;
+  }
+  const order = orderResult.value;
 
   if (!order) {
     throw new Response("Order not found", { status: 404 });
@@ -838,6 +864,27 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
+  try {
+    return await salesOrderDetailAction(request, params);
+  } catch (error) {
+    const { maintenanceActionResult } = await import(
+      "../financial-maintenance.server"
+    );
+    const maintenance = maintenanceActionResult(error);
+    if (maintenance) {
+      return Response.json(
+        { ok: false, error: maintenance.error },
+        { status: maintenance.status },
+      );
+    }
+    throw error;
+  }
+}
+
+async function salesOrderDetailAction(
+  request: Request,
+  params: ActionFunctionArgs["params"],
+) {
   const { session, admin } = await requireAdminAuth(request);
   const orderId = params.orderId;
   if (!orderId) {
@@ -962,10 +1009,20 @@ export async function action({ request, params }: ActionFunctionArgs) {
     const requestedInvoice = requestedInvoiceId
       ? await loadInvoiceById(session.shop, requestedInvoiceId)
       : null;
+    const invoiceHistory = await loadInvoicesForOrder(session.shop, orderGid);
+    if (!requestedInvoiceId && invoiceHistory.length > 1) {
+      return Response.json(
+        {
+          ok: false,
+          error: "Choose the exact invoice before creating a credit note.",
+        },
+        { status: 400 },
+      );
+    }
     const invoiceMeta = await getInvoicedMetaByOrderGids(session.shop, [
       orderGid,
     ]);
-    const targetInvoice = requestedInvoice ?? invoiceMeta.get(orderGid);
+    const targetInvoice = requestedInvoice ?? invoiceHistory[0] ?? invoiceMeta.get(orderGid);
     if (
       (requestedInvoiceId &&
         (!requestedInvoice || requestedInvoice.orderGid !== orderGid)) ||
@@ -1308,7 +1365,7 @@ const PREVIEW_CLIENT_MAX = 24;
 const previewClientCache = new Map<string, { expires: number; data: unknown }>();
 
 function previewCacheKeyFromUrl(url: URL) {
-  return `${url.pathname}?template=${url.searchParams.get("template") || ""}`;
+  return `${url.pathname}?template=${url.searchParams.get("template") || ""}&invoiceId=${url.searchParams.get("invoiceId") || ""}`;
 }
 
 function previewCacheKeyFromHref(href: string) {
@@ -1405,6 +1462,65 @@ export async function clientLoader({
 
 export default function SalesOrderDocumentPage() {
   const data = useLoaderData<typeof loader>();
+  if ("invoiceSelection" in data && data.invoiceSelection) {
+    return <InvoiceLinkSelectionPage data={data} />;
+  }
+  return <SalesOrderDocumentPageInner />;
+}
+
+function InvoiceLinkSelectionPage({
+  data,
+}: {
+  data: {
+    invoiceSelection: Array<{
+      id: string;
+      documentNumber: string | null;
+      invoicedAt: string;
+      voided: boolean;
+      archived: boolean;
+      lifecycleStatus: string | null;
+    }>;
+    documentMode: string;
+    orderId: string;
+  };
+}) {
+  const navigate = useNavigate();
+  const isCreditNote = data.documentMode === "credit-note";
+  return (
+    <AppProvider i18n={enTranslations}>
+      <Box padding="400">
+        <Card>
+          <BlockStack gap="300">
+            <Text as="h1" variant="headingLg">
+              {isCreditNote ? "Choose a credit note invoice" : "Choose an invoice"}
+            </Text>
+            <Text as="p">
+              This order has more than one invoice. Open the exact invoice instead
+              of using an order-only link.
+            </Text>
+            {data.invoiceSelection.map((invoice) => (
+              <Button
+                key={invoice.id}
+                onClick={() => {
+                  const path = isCreditNote ? "credit-note" : "invoice";
+                  navigate(
+                    `/app/${path}/${encodeURIComponent(data.orderId)}?invoiceId=${encodeURIComponent(invoice.id)}`,
+                  );
+                }}
+              >
+                {`${invoice.documentNumber || invoice.id}${invoice.voided ? " · Voided" : ""}${invoice.archived ? " · Archived" : ""}`}
+              </Button>
+            ))}
+          </BlockStack>
+        </Card>
+      </Box>
+    </AppProvider>
+  );
+}
+
+function SalesOrderDocumentPageInner() {
+  const loaderData = useLoaderData<typeof loader>();
+  const data = loaderData as Extract<typeof loaderData, { order: unknown }>;
   const { language, t } = useAdminI18n();
   const navigate = useNavigate();
   const location = useLocation();
@@ -2120,6 +2236,8 @@ export default function SalesOrderDocumentPage() {
     formData.set("orderId", data.order.id);
     // Email templates do not have a dedicated draft kind — use invoice copy.
     formData.set("documentKind", documentKind);
+    const selectedInvoiceId = searchParams.get("invoiceId");
+    if (selectedInvoiceId) formData.set("invoiceId", selectedInvoiceId);
     formData.set("toEmail", email);
     formData.set(
       "documentNumber",
@@ -2202,6 +2320,7 @@ export default function SalesOrderDocumentPage() {
     previewOrder.documentNumber,
     revalidator,
     sendFetcher,
+    searchParams,
     t,
   ]);
 

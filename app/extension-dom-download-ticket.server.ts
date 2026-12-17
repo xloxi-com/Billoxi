@@ -32,6 +32,8 @@ export async function createDomDownloadTicket(args: {
     new URL(args.request.url).origin,
   );
   exportUrl.searchParams.set("document", args.documentKind);
+  const invoiceId = new URL(args.request.url).searchParams.get("invoiceId");
+  if (invoiceId) exportUrl.searchParams.set("invoiceId", invoiceId);
 
   const exportRequest = new Request(exportUrl.toString(), {
     method: "GET",

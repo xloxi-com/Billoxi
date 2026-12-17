@@ -9,6 +9,7 @@ import {
 import { getCreditNoteOrderGids } from "../order-credit-note-status.server";
 import { getDraftMetaByOrderGids } from "../order-invoice-draft-status.server";
 import { getInvoicedOrderGids } from "../order-invoice-status.server";
+import { loadInvoicesForOrder } from "../invoice-lifecycle.server";
 import { getPackingSlipOrderGids } from "../order-packing-slip-status.server";
 import { getReturnOrderGids } from "../order-return-status.server";
 import {
@@ -101,6 +102,13 @@ async function assertDocumentAvailableForDownload(
         "Your invoice download is available after the order is converted to an invoice in Billoxi. For COD or custom payment orders, use the sales order download link until then.",
       );
     }
+    const invoices = await loadInvoicesForOrder(shop, gid);
+    if (invoices.length > 1) {
+      throw unavailableResponse(
+        "Choose the invoice download",
+        "This order has more than one invoice. Contact the store for the exact invoice PDF.",
+      );
+    }
     return;
   }
 
@@ -132,6 +140,13 @@ async function assertDocumentAvailableForDownload(
       throw unavailableResponse(
         "Credit note not available yet",
         "This credit note is available after it is created in Billoxi.",
+      );
+    }
+    const invoices = await loadInvoicesForOrder(shop, gid);
+    if (invoices.length > 1) {
+      throw unavailableResponse(
+        "Choose the credit note download",
+        "This order has more than one invoice. Contact the store for the exact credit note PDF.",
       );
     }
   }

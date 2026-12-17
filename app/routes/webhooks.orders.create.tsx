@@ -9,6 +9,7 @@ import {
   loadSelectedTemplateForShop,
 } from "../shop-settings.server";
 import { invalidateCurrentOrderViews } from "../webhook-order-invalidation.server";
+import { holdFinancialWebhookIfPaused } from "../financial-webhook-inbox.server";
 
 function orderGidFromCreatePayload(payload: unknown): string | null {
   if (!payload || typeof payload !== "object") return null;
@@ -44,6 +45,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const orderGid = orderGidFromCreatePayload(payload);
   if (!orderGid) {
     console.warn("orders/create: missing order id", { shop });
+    return new Response();
+  }
+
+  if (
+    await holdFinancialWebhookIfPaused({
+      request,
+      shop,
+      topic: topic || "orders/create",
+      orderGid,
+    })
+  ) {
     return new Response();
   }
 

@@ -201,7 +201,6 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
     );
     assert.equal(new Set(sameOrder).size, 1);
 
-    await prisma.$disconnect();
   });
 
   it("keeps credit notes, replacement invoices, and 100-request issuance stable", async () => {
@@ -454,7 +453,6 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
       }),
     );
 
-    await prisma.$disconnect();
   });
 
   it("keeps the mandatory invoice fixture continuous through replacement and restore", async () => {

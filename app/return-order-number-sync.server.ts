@@ -2,10 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import prisma from "./db.server";
 import {
-  formatNumberSeriesValue,
   normalizeNumberSeriesEntry,
-  resolveNumberSeriesNextSequence,
-  widenStartingNumberPad,
   type NumberSeriesEntry,
 } from "./number-series";
 import {
@@ -14,6 +11,8 @@ import {
   saveNumberSeriesForShop,
 } from "./shop-settings.server";
 import { getLastReturnAllocatedSequence } from "./order-return-status.server";
+import { withFinancialWrite } from "./financial-maintenance.server";
+import { reserveDocumentNumber } from "./transaction-number.server";
 import type { AdminGraphql } from "./sales-order-number.server";
 import { invalidateSalesOrdersCache } from "./sales-orders.server";
 
@@ -277,52 +276,27 @@ async function fetchAllReturnOrderGidsByCreatedAtOldestFirst(
   return ids;
 }
 
-async function upsertReturnNumber(
-  shop: string,
-  orderGid: string,
-  sequence: number,
-  documentNumber: string,
-): Promise<void> {
-  const updated = await prisma.$executeRaw`
-    UPDATE "OrderReturnStatus"
-    SET
-      sequence = ${sequence},
-      "documentNumber" = ${documentNumber},
-      "convertedAt" = COALESCE("convertedAt", CURRENT_TIMESTAMP),
-      "updatedAt" = CURRENT_TIMESTAMP
-    WHERE shop = ${shop}
-      AND "orderGid" = ${orderGid}
-  `;
-  if (Number(updated) > 0) return;
-
-  await prisma.$executeRaw`
-    INSERT INTO "OrderReturnStatus" (
-      id, shop, "orderGid", "convertedAt", sequence, "documentNumber",
-      "createdAt", "updatedAt"
-    )
-    VALUES (
-      ${randomUUID()},
-      ${shop},
-      ${orderGid},
-      CURRENT_TIMESTAMP,
-      ${sequence},
-      ${documentNumber},
-      CURRENT_TIMESTAMP,
-      CURRENT_TIMESTAMP
-    )
-    ON CONFLICT (shop, "orderGid") DO UPDATE
-    SET
-      sequence = EXCLUDED.sequence,
-      "documentNumber" = EXCLUDED."documentNumber",
-      "updatedAt" = CURRENT_TIMESTAMP
-  `;
-}
-
 /**
  * Merchant-triggered sync: assign RET- numbers to all Shopify orders with returns
  * using saved Prefix + Starting number (oldest → newest). Replaces existing RET- numbers.
  */
 export async function syncReturnOrderNumbersForShop(
+  shop: string,
+  admin: AdminGraphql,
+): Promise<{
+  assigned: number;
+  skipped: number;
+  lastNumber: string | null;
+  lastAllocatedSequence: number | null;
+  returnOrderSync: Awaited<ReturnType<typeof getReturnOrderNumbersSyncStatus>>;
+  numberSeries: Awaited<ReturnType<typeof loadNumberSeriesForShop>>;
+}> {
+  return withFinancialWrite(shop, "return-number-sync", () =>
+    syncReturnOrderNumbersForShopUnlocked(shop, admin),
+  );
+}
+
+async function syncReturnOrderNumbersForShopUnlocked(
   shop: string,
   admin: AdminGraphql,
 ): Promise<{
@@ -382,31 +356,68 @@ export async function syncReturnOrderNumbersForShop(
       }
     }
 
-    await clearAllReturnDocumentNumbers(shop);
-
-    let sequence = resolveNumberSeriesNextSequence(series, null);
-    const digitWidth = Math.max(
-      series.startingNumber.replace(/\D/g, "").length,
-      String(sequence + Math.max(0, orderGids.length - 1)).length,
-      1,
-    );
-    const paddedEntry = {
-      ...series,
-      startingNumber: widenStartingNumberPad(series.startingNumber, digitWidth),
-    };
-
     let assigned = 0;
     let lastNumber: string | null = null;
     let lastSequence: number | null = null;
 
     for (const orderGid of orderGids) {
-      const documentNumber = formatNumberSeriesValue(paddedEntry, sequence);
-      await upsertReturnNumber(shop, orderGid, sequence, documentNumber);
+      const documentNumber = await prisma.$transaction(async (tx) => {
+        const current = await tx.$queryRaw<
+          Array<{ id: string; documentNumber: string | null; sequence: number | null }>
+        >`
+          SELECT id, "documentNumber", sequence
+          FROM "OrderReturnStatus"
+          WHERE shop = ${shop}
+            AND "orderGid" = ${orderGid}
+          LIMIT 1
+          FOR UPDATE
+        `;
+        if (current[0]?.documentNumber) return current[0].documentNumber;
+        const documentId = current[0]?.id ?? randomUUID();
+        const reserved = await reserveDocumentNumber(tx, {
+          shop,
+          documentType: "return",
+          entry: series,
+          documentId,
+          orderGid,
+          lifecycleStatus: "issued",
+        });
+        if (current[0]) {
+          await tx.$executeRaw`
+            UPDATE "OrderReturnStatus"
+            SET
+              sequence = ${reserved.sequence},
+              "documentNumber" = ${reserved.documentNumber},
+              "convertedAt" = COALESCE("convertedAt", CURRENT_TIMESTAMP),
+              "updatedAt" = CURRENT_TIMESTAMP
+            WHERE shop = ${shop}
+              AND id = ${current[0].id}
+              AND "documentNumber" IS NULL
+          `;
+        } else {
+          await tx.$executeRaw`
+            INSERT INTO "OrderReturnStatus" (
+              id, shop, "orderGid", "convertedAt", sequence, "documentNumber",
+              "createdAt", "updatedAt"
+            )
+            VALUES (
+              ${documentId},
+              ${shop},
+              ${orderGid},
+              CURRENT_TIMESTAMP,
+              ${reserved.sequence},
+              ${reserved.documentNumber},
+              CURRENT_TIMESTAMP,
+              CURRENT_TIMESTAMP
+            )
+          `;
+        }
+        return reserved.documentNumber;
+      });
       assigned += 1;
       lastNumber = documentNumber;
-      lastSequence = sequence;
-      sequence += 1;
     }
+    lastSequence = await getLastReturnAllocatedSequence(shop);
 
     const clearedReturn = { ...numberSeries.return };
     delete (clearedReturn as { nextSequence?: number }).nextSequence;

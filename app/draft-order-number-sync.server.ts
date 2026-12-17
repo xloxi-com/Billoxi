@@ -2,10 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import prisma from "./db.server";
 import {
-  formatNumberSeriesValue,
   normalizeNumberSeriesEntry,
-  resolveNumberSeriesNextSequence,
-  widenStartingNumberPad,
   type NumberSeriesEntry,
 } from "./number-series";
 import {
@@ -13,7 +10,11 @@ import {
   loadNumberSyncFlagsForShop,
   saveNumberSeriesForShop,
 } from "./shop-settings.server";
-import { getLastDraftAllocatedSequence } from "./order-invoice-draft-status.server";
+import {
+  getLastDraftAllocatedSequence,
+  markOrderDraft,
+} from "./order-invoice-draft-status.server";
+import { withFinancialWrite } from "./financial-maintenance.server";
 import type { AdminGraphql } from "./sales-order-number.server";
 
 const syncInFlight = new Map<string, Promise<void>>();
@@ -253,52 +254,28 @@ async function fetchAllDraftOrderGidsByCreatedAtOldestFirst(
   return rows.map((row) => row.id);
 }
 
-async function upsertDraftNumber(
-  shop: string,
-  orderGid: string,
-  sequence: number,
-  documentNumber: string,
-): Promise<void> {
-  const updated = await prisma.$executeRaw`
-    UPDATE "OrderInvoiceDraftStatus"
-    SET
-      sequence = ${sequence},
-      "documentNumber" = ${documentNumber},
-      "draftedAt" = COALESCE("draftedAt", CURRENT_TIMESTAMP),
-      "updatedAt" = CURRENT_TIMESTAMP
-    WHERE shop = ${shop}
-      AND "orderGid" = ${orderGid}
-  `;
-  if (Number(updated) > 0) return;
-
-  await prisma.$executeRaw`
-    INSERT INTO "OrderInvoiceDraftStatus" (
-      id, shop, "orderGid", "draftedAt", sequence, "documentNumber",
-      "createdAt", "updatedAt"
-    )
-    VALUES (
-      ${randomUUID()},
-      ${shop},
-      ${orderGid},
-      CURRENT_TIMESTAMP,
-      ${sequence},
-      ${documentNumber},
-      CURRENT_TIMESTAMP,
-      CURRENT_TIMESTAMP
-    )
-    ON CONFLICT (shop, "orderGid") DO UPDATE
-    SET
-      sequence = EXCLUDED.sequence,
-      "documentNumber" = EXCLUDED."documentNumber",
-      "updatedAt" = CURRENT_TIMESTAMP
-  `;
-}
 
 /**
  * Merchant-triggered sync: assign DFT- numbers to all Shopify draft orders
  * using saved Prefix + Starting number (oldest → newest). Replaces existing DFT- numbers.
  */
 export async function syncDraftOrderNumbersForShop(
+  shop: string,
+  admin: AdminGraphql,
+): Promise<{
+  assigned: number;
+  skipped: number;
+  lastNumber: string | null;
+  lastAllocatedSequence: number | null;
+  draftOrderSync: Awaited<ReturnType<typeof getDraftOrderNumbersSyncStatus>>;
+  numberSeries: Awaited<ReturnType<typeof loadNumberSeriesForShop>>;
+}> {
+  return withFinancialWrite(shop, "draft-number-sync", () =>
+    syncDraftOrderNumbersForShopUnlocked(shop, admin),
+  );
+}
+
+async function syncDraftOrderNumbersForShopUnlocked(
   shop: string,
   admin: AdminGraphql,
 ): Promise<{
@@ -358,33 +335,17 @@ export async function syncDraftOrderNumbersForShop(
       }
     }
 
-    // Replace any partial / out-of-order numbers so sync always starts from series.
-    await clearAllDraftDocumentNumbers(shop);
-
-    const startLast: number | null = null;
-    let sequence = resolveNumberSeriesNextSequence(series, startLast);
-    const digitWidth = Math.max(
-      series.startingNumber.replace(/\D/g, "").length,
-      String(sequence + Math.max(0, orderGids.length - 1)).length,
-      1,
-    );
-    const paddedEntry = {
-      ...series,
-      startingNumber: widenStartingNumberPad(series.startingNumber, digitWidth),
-    };
-
     let assigned = 0;
     let lastNumber: string | null = null;
     let lastSequence: number | null = null;
 
     for (const orderGid of orderGids) {
-      const documentNumber = formatNumberSeriesValue(paddedEntry, sequence);
-      await upsertDraftNumber(shop, orderGid, sequence, documentNumber);
+      const documentNumber = (await markOrderDraft(shop, orderGid))?.trim() || null;
+      if (!documentNumber) continue;
       assigned += 1;
       lastNumber = documentNumber;
-      lastSequence = sequence;
-      sequence += 1;
     }
+    lastSequence = await getLastDraftAllocatedSequence(shop);
 
     // Clear nextSequence override so Preview follows last allocated + 1.
     const clearedDraft = { ...numberSeries.draft };

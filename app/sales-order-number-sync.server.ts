@@ -21,6 +21,7 @@ import {
   type AdminGraphql,
 } from "./sales-order-number.server";
 import { invalidateSalesOrdersCache } from "./sales-orders.server";
+import { withFinancialWrite } from "./financial-maintenance.server";
 
 /** Tracks shops that completed a sync this process — cleared when DB says unsynced. */
 const syncedShops = new Set<string>();
@@ -200,6 +201,23 @@ async function clearSalesOrderNumbersSynced(shop: string): Promise<void> {
  * using the saved Prefix + Starting number (oldest → newest).
  */
 export async function syncSalesOrderNumbersForShop(
+  shop: string,
+  admin: AdminGraphql,
+): Promise<{
+  assigned: number;
+  skipped: number;
+  lastNumber: string | null;
+  lastAllocatedSequence: number | null;
+  canReset: boolean;
+  salesOrderSync: SalesOrderSyncStatus;
+  numberSeries: Awaited<ReturnType<typeof loadNumberSeriesForShop>>;
+}> {
+  return withFinancialWrite(shop, "sales-order-number-sync", () =>
+    syncSalesOrderNumbersForShopUnlocked(shop, admin),
+  );
+}
+
+async function syncSalesOrderNumbersForShopUnlocked(
   shop: string,
   admin: AdminGraphql,
 ): Promise<{

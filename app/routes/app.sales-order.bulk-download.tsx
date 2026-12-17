@@ -67,6 +67,7 @@ export async function action({ request }: ActionFunctionArgs) {
         orderId: orderIds[0]!,
         templateId,
         documentKind,
+        invoiceId: String(formData.get("invoiceId") || "") || null,
       });
 
       void incrementShopMonthlyUsage(

@@ -39,7 +39,10 @@ import {
   getCreditNoteMetaByInvoiceId,
   getCreditNoteMetaByOrderGids,
 } from "../order-credit-note-status.server";
-import { loadInvoiceById } from "../invoice-lifecycle.server";
+import {
+  InvoiceLinkAmbiguousError,
+  loadInvoiceById,
+} from "../invoice-lifecycle.server";
 import { ensurePackingSlipDocumentNumbers, getPackingSlipMetaByOrderGids } from "../order-packing-slip-status.server";
 import {
   ensureReturnDocumentNumbers,
@@ -204,18 +207,30 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     );
     const salesOrderTemplateId = resolveSalesOrderTemplateId(shopSelectedSo);
 
-    const [order, template] = await Promise.all([
-      loadIssuedCreditNoteDocument(admin, orderGid, {
-        shop: session.shop,
-        invoiceId: url.searchParams.get("invoiceId"),
-      }),
-      loadDocumentTemplateSettings(
-        session.shop,
-        "credit-note",
-        templateId,
-        admin,
-      ),
-    ]);
+    let order;
+    let template;
+    try {
+      [order, template] = await Promise.all([
+        loadIssuedCreditNoteDocument(admin, orderGid, {
+          shop: session.shop,
+          invoiceId: url.searchParams.get("invoiceId"),
+        }),
+        loadDocumentTemplateSettings(
+          session.shop,
+          "credit-note",
+          templateId,
+          admin,
+        ),
+      ]);
+    } catch (error) {
+      if (error instanceof InvoiceLinkAmbiguousError) {
+        return Response.json(
+          { ok: false, error: error.message },
+          { status: 409 },
+        );
+      }
+      throw error;
+    }
 
     if (!order) {
       return Response.json(
@@ -425,14 +440,27 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       shopSelectedSalesOrderTemplateId,
     );
 
-    const [order, template, invoiceMeta] = await Promise.all([
-      loadIssuedInvoiceDocument(admin, orderGid, {
-        shop: session.shop,
-        invoiceId: url.searchParams.get("invoiceId"),
-      }),
-      loadDocumentTemplateSettings(session.shop, "invoice", templateId, admin),
-      getInvoicedMetaByOrderGids(session.shop, [orderGid]),
-    ]);
+    let order;
+    let template;
+    let invoiceMeta;
+    try {
+      [order, template, invoiceMeta] = await Promise.all([
+        loadIssuedInvoiceDocument(admin, orderGid, {
+          shop: session.shop,
+          invoiceId: url.searchParams.get("invoiceId"),
+        }),
+        loadDocumentTemplateSettings(session.shop, "invoice", templateId, admin),
+        getInvoicedMetaByOrderGids(session.shop, [orderGid]),
+      ]);
+    } catch (error) {
+      if (error instanceof InvoiceLinkAmbiguousError) {
+        return Response.json(
+          { ok: false, error: error.message },
+          { status: 409 },
+        );
+      }
+      throw error;
+    }
 
     if (!order) {
       return Response.json(
@@ -441,7 +469,24 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       );
     }
 
-    const currentMeta = invoiceMeta.get(order.id);
+    const requestedInvoiceId = url.searchParams.get("invoiceId");
+    const requestedInvoice = requestedInvoiceId
+      ? await loadInvoiceById(session.shop, requestedInvoiceId)
+      : null;
+    if (requestedInvoiceId && (!requestedInvoice || requestedInvoice.orderGid !== orderGid)) {
+      return Response.json(
+        { ok: false, error: "Invoice not found" },
+        { status: 404 },
+      );
+    }
+    const currentMeta = requestedInvoice
+      ? {
+          documentNumber: requestedInvoice.documentNumber,
+          invoicedAt: requestedInvoice.invoicedAt,
+          customerNote: requestedInvoice.customerNote,
+          terms: requestedInvoice.terms,
+        }
+      : invoiceMeta.get(order.id);
     if (!currentMeta) {
       return Response.json(
         { ok: false, error: "Invoice not found for this order" },

@@ -160,6 +160,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
         admin,
         shop: access.shop,
         orderId: access.orderId,
+        invoiceId: access.invoiceId,
         documentKinds: parseDocumentKinds(access.documents),
       });
       const html = await buildExtensionPrintHtml(pages, {
@@ -239,6 +240,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
   const orderId = String(url.searchParams.get("orderId") || "")
     .replace(/^gid:\/\/shopify\/(?:DraftOrder|Order)\//i, "")
     .trim();
+  const invoiceId = String(url.searchParams.get("invoiceId") || "").trim() || null;
   const documentKinds = parseDocumentKinds(
     String(url.searchParams.get("document") || "sales-order"),
   );
@@ -276,6 +278,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
           admin,
           shop: session.shop,
           orderId,
+          invoiceId,
           documentKinds,
         })
       : [];
@@ -319,6 +322,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
         orderId,
         documents: documentKinds,
         autoprint,
+        invoiceId,
       });
       relativeSrc = `/extension-document-print?printToken=${encodeURIComponent(printToken)}&t=${Date.now()}`;
     } else {

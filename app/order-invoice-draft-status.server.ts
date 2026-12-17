@@ -9,6 +9,7 @@ import {
 import { loadNumberSeriesEntryForShop, raiseNumberSeriesNextSequence } from "./shop-settings.server";
 import { withBoundedDatabaseRetry } from "./db-retry.server";
 import { reserveDocumentNumber } from "./transaction-number.server";
+import { withFinancialWrite } from "./financial-maintenance.server";
 
 type OrderGidRow = { orderGid: string };
 
@@ -305,6 +306,12 @@ export async function ensureDraftDocumentNumbers(
 
 /** Mark a Shopify order / draft order as a draft invoice and assign DFT- number. */
 export async function markOrderDraft(shop: string, orderGid: string) {
+  return withFinancialWrite(shop, "draft-finalize", () =>
+    markOrderDraftUnlocked(shop, orderGid),
+  );
+}
+
+async function markOrderDraftUnlocked(shop: string, orderGid: string) {
   const existing = await prisma.$queryRaw<
     Array<{ documentNumber: string | null }>
   >`
@@ -424,6 +431,15 @@ export async function markOrderDraft(shop: string, orderGid: string) {
 
 /** Remove draft marks for the given orders. */
 export async function unmarkOrdersDraft(
+  shop: string,
+  orderGids: string[],
+): Promise<number> {
+  return withFinancialWrite(shop, "draft-delete", () =>
+    unmarkOrdersDraftUnlocked(shop, orderGids),
+  );
+}
+
+async function unmarkOrdersDraftUnlocked(
   shop: string,
   orderGids: string[],
 ): Promise<number> {

@@ -273,6 +273,46 @@ model ShopMonthlyUsage {
   @@index([shop])
 }
 
+/// Shared financial-write maintenance mode for all serverless instances.
+model FinancialMaintenanceState {
+  id               String    @id
+  mode             String    @default("normal")
+  updatedAt        DateTime  @default(now())
+  drainRequestedAt DateTime?
+}
+
+/// In-flight financial write leases used by the maintenance drain barrier.
+model FinancialWriteLease {
+  id        String   @id
+  shop      String
+  operation String
+  startedAt DateTime @default(now())
+  expiresAt DateTime
+
+  @@index([expiresAt])
+}
+
+/// Durable tenant-isolated inbox for financial webhooks received during maintenance.
+model FinancialWebhookInbox {
+  id          String    @id
+  shop        String
+  topic       String
+  webhookId   String
+  eventId     String?
+  orderGid    String?
+  detail      String?
+  status      String    @default("pending")
+  attempts    Int       @default(0)
+  lastError   String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @default(now())
+  processedAt DateTime?
+
+  @@unique([shop, webhookId])
+  @@index([shop, status])
+  @@index([status, updatedAt])
+}
+
 /** Recent print / download / send activity for home Event Logs. */
 model DocumentEventLog {
   id             String   @id @default(cuid())

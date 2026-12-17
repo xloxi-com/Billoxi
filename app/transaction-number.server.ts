@@ -486,6 +486,42 @@ function rejectMessage(
   return `${used} is already used. Enter ${min} or higher.`;
 }
 
+export async function recordExistingDocumentNumber(
+  tx: Tx,
+  args: {
+    shop: string;
+    documentType: NumberSeriesModuleId;
+    entry: NumberSeriesEntry;
+    sequence: number;
+    documentNumber: string;
+    documentId?: string | null;
+    orderGid?: string | null;
+    lifecycleStatus?: DocumentNumberLifecycleStatus;
+  },
+): Promise<void> {
+  const seriesKey = seriesKeyFromEntry(args.entry);
+  await tx.$executeRaw`
+    INSERT INTO "DocumentNumberReservation" (
+      id, shop, "documentType", "seriesKey", sequence, "documentNumber",
+      "documentId", "orderGid", "lifecycleStatus", "allocatedAt"
+    )
+    VALUES (
+      ${randomUUID()},
+      ${args.shop},
+      ${args.documentType},
+      ${seriesKey},
+      ${args.sequence},
+      ${args.documentNumber},
+      ${args.documentId ?? null},
+      ${args.orderGid ?? null},
+      ${args.lifecycleStatus ?? "issued"},
+      CURRENT_TIMESTAMP
+    )
+    ON CONFLICT ("shop", "documentType", "documentNumber") DO NOTHING
+  `;
+  await persistHighWater(tx, args.shop, args.documentType, seriesKey, args.sequence);
+}
+
 export async function persistRecoveredDocumentFloor(
   shop: string,
   documentType: NumberSeriesModuleId,

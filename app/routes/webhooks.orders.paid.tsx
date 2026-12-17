@@ -5,6 +5,10 @@ import { issueInvoiceFromCurrentSalesOrder } from "../invoice-issuance.server";
 import { invalidateCurrentOrderViews } from "../webhook-order-invalidation.server";
 import { loadInvoiceSettingsForShop } from "../shop-settings.server";
 import { shopHasCapability } from "../plan-access.server";
+import {
+  holdFinancialWebhookIfPaused,
+  maybeReplayPendingFinancialWebhooks,
+} from "../financial-webhook-inbox.server";
 
 function orderGidFromPaidPayload(payload: unknown): string | null {
   if (!payload || typeof payload !== "object") return null;
@@ -43,6 +47,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return new Response();
   }
   invalidateCurrentOrderViews(shop, orderGid);
+
+  if (
+    await holdFinancialWebhookIfPaused({
+      request,
+      shop,
+      topic: topic || "orders/paid",
+      orderGid,
+    })
+  ) {
+    return new Response();
+  }
+
+  await maybeReplayPendingFinancialWebhooks();
 
   try {
     if (!(await shopHasCapability(shop, "autoInvoice"))) {

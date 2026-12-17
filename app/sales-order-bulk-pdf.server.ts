@@ -28,8 +28,10 @@ import {
 } from "./order-invoice-status.server";
 import {
   ensureCreditNoteDocumentNumbers,
+  getCreditNoteMetaByInvoiceId,
   getCreditNoteMetaByOrderGids,
 } from "./order-credit-note-status.server";
+import { loadInvoiceById, loadInvoicesForOrder } from "./invoice-lifecycle.server";
 import { ensurePackingSlipDocumentNumbers, getPackingSlipMetaByOrderGids } from "./order-packing-slip-status.server";
 import {
   ensureReturnDocumentNumbers,
@@ -179,6 +181,7 @@ async function prepareOrdersForPdf(args: {
   orderIds: string[];
   templateId?: string | null;
   documentKind?: string | null;
+  invoiceId?: string | null;
 }): Promise<BuiltPdfEntry[]> {
   const documentKind = resolveDocumentKind(args.documentKind);
   const orderIds = [
@@ -275,6 +278,23 @@ async function prepareOrdersForPdf(args: {
     return out;
   }
 
+  if (
+    (documentKind === "invoice" || documentKind === "credit-note") &&
+    !args.invoiceId &&
+    orderIds.length === 1
+  ) {
+    const invoices = await loadInvoicesForOrder(
+      args.shop,
+      toOrderGid(orderIds[0]!),
+    );
+    if (invoices.length > 1) {
+      throw new Response(
+        "This order has more than one invoice. Choose the invoice to download.",
+        { status: 409 },
+      );
+    }
+  }
+
   if (documentKind === "credit-note") {
     const [shopSelected, shopSelectedSo] = await Promise.all([
       loadSelectedTemplateForShop(args.shop, "credit-note"),
@@ -315,7 +335,10 @@ async function prepareOrdersForPdf(args: {
       BULK_PDF_CONCURRENCY,
       async (orderId) => {
         const orderGid = toOrderGid(orderId);
-        const credit = creditMeta.get(orderGid);
+        const credit =
+          args.invoiceId && orderIds.length === 1
+            ? await getCreditNoteMetaByInvoiceId(args.shop, args.invoiceId)
+            : creditMeta.get(orderGid);
         if (!credit) return null;
 
         const { loadIssuedCreditNoteDocument } = await import(
@@ -417,7 +440,22 @@ async function prepareOrdersForPdf(args: {
       BULK_PDF_CONCURRENCY,
       async (orderId) => {
         const orderGid = toOrderGid(orderId);
-        const meta = invoiceMeta.get(orderGid);
+        const requested =
+          args.invoiceId && orderIds.length === 1
+            ? await loadInvoiceById(args.shop, args.invoiceId)
+            : null;
+        if (args.invoiceId && orderIds.length === 1 && (!requested || requested.orderGid !== orderGid)) {
+          return null;
+        }
+        const meta = requested
+          ? {
+              id: requested.id,
+              documentNumber: requested.documentNumber,
+              invoicedAt: requested.invoicedAt,
+              customerNote: requested.customerNote,
+              terms: requested.terms,
+            }
+          : invoiceMeta.get(orderGid);
         if (!meta) return null;
 
         const order = await loadIssuedInvoiceDocument(args.admin, orderGid, {
@@ -711,6 +749,7 @@ export async function buildSalesOrderPdfFile(args: {
   orderId: string;
   templateId?: string | null;
   documentKind?: string | null;
+  invoiceId?: string | null;
 }): Promise<{
   pdf: Uint8Array;
   fileName: string;
@@ -723,6 +762,7 @@ export async function buildSalesOrderPdfFile(args: {
     orderIds: [args.orderId],
     templateId: args.templateId,
     documentKind: args.documentKind,
+    invoiceId: args.invoiceId,
   });
   const entry = prepared[0];
   if (!entry) {

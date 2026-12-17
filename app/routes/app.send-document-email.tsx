@@ -73,6 +73,7 @@ export async function action({ request }: ActionFunctionArgs) {
     currency: String(formData.get("currency") || "USD"),
     referenceNumber: String(formData.get("referenceNumber") || "") || null,
     templateId: String(formData.get("templateId") || "") || null,
+    invoiceId: String(formData.get("invoiceId") || "") || null,
     pdfAttachment,
   });
 

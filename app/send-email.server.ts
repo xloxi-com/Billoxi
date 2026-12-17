@@ -110,6 +110,7 @@ export async function sendDocumentEmail(args: {
   currency: string;
   referenceNumber?: string | null;
   templateId?: string | null;
+  invoiceId?: string | null;
   /** Prefer client DOM PDF (same as Download) over server jsPDF fallback. */
   pdfAttachment?: {
     filename: string;
@@ -205,6 +206,7 @@ export async function sendDocumentEmail(args: {
           orderId: args.orderId,
           templateId: args.templateId,
           documentKind: args.documentKind,
+          invoiceId: args.invoiceId,
         });
         pdfAttachment = {
           filename: fileName,
