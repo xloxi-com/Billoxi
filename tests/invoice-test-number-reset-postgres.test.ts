@@ -43,6 +43,8 @@ async function cleanup(
   shops: string[],
 ) {
   for (const shop of shops) {
+    await prisma.$executeRaw`DELETE FROM "PendingGenuineInvoiceEvent" WHERE shop = ${shop}`;
+    await prisma.$executeRaw`DELETE FROM "ShopInvoiceNumberingMode" WHERE shop = ${shop}`;
     await prisma.$executeRaw`DELETE FROM "OrderCreditNoteStatus" WHERE shop = ${shop}`;
     await prisma.$executeRaw`DELETE FROM "OrderInvoiceStatus" WHERE shop = ${shop}`;
     await prisma.$executeRaw`DELETE FROM "OrderInvoiceDraftStatus" WHERE shop = ${shop}`;

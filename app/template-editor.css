@@ -556,6 +556,24 @@
   aspect-ratio: 11 / 8.5;
 }
 
+.live-document__test-banner {
+  margin: 0 0 1.25em;
+  padding: 0.65em 0.85em;
+  border: 2px solid #8a6116;
+  background: #fff4ce;
+  color: #4a3200;
+  font-weight: 700;
+  font-size: 0.95em;
+  letter-spacing: 0.02em;
+  text-align: center;
+  text-transform: uppercase;
+}
+
+.live-document--test-invoice {
+  outline: 2px dashed #8a6116;
+  outline-offset: 4px;
+}
+
 .live-document {
   display: flex;
   box-sizing: border-box;

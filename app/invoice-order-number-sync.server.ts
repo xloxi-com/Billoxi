@@ -406,12 +406,27 @@ export async function syncInvoiceOrderNumbersForShop(
       const { issueInvoiceFromCurrentSalesOrder } = await import(
         "./invoice-issuance.server"
       );
-      const documentNumber = await issueInvoiceFromCurrentSalesOrder({
-        admin,
-        shop,
-        orderGid,
-        automatic: true,
-      });
+      let documentNumber: string | null = null;
+      try {
+        documentNumber = await issueInvoiceFromCurrentSalesOrder({
+          admin,
+          shop,
+          orderGid,
+          automatic: true,
+        });
+      } catch (error) {
+        const { InvoiceIssuanceError } = await import(
+          "./invoice-financial-snapshot"
+        );
+        if (
+          error instanceof InvoiceIssuanceError &&
+          error.code === "genuine-deferred-in-test-mode"
+        ) {
+          skipped += 1;
+          continue;
+        }
+        throw error;
+      }
       if (!documentNumber) {
         skipped += 1;
         continue;

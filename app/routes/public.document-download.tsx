@@ -109,6 +109,21 @@ async function assertDocumentAvailableForDownload(
         "This order has more than one invoice. Contact the store for the exact invoice PDF.",
       );
     }
+    const { isTestScopedInvoice } = await import(
+      "../invoice-numbering-mode.server"
+    );
+    const isTest = await isTestScopedInvoice({
+      shop,
+      orderGid: gid,
+      invoiceId: invoices[0]?.id,
+      documentNumber: invoices[0]?.documentNumber,
+    });
+    if (isTest) {
+      throw unavailableResponse(
+        "Test invoice unavailable",
+        "This invoice is a test document and is not available for customer download.",
+      );
+    }
     return;
   }
 

@@ -58,6 +58,7 @@ type OrderInvoiceNumberRow = {
   archivedAt?: Date | null;
   replacesInvoiceId?: string | null;
   lifecycleStatus?: string | null;
+  numberingScope?: string | null;
 };
 
 export type InvoicedOrderMeta = {
@@ -73,6 +74,7 @@ export type InvoicedOrderMeta = {
   archivedAt?: Date | null;
   replacesInvoiceId?: string | null;
   lifecycleStatus?: string | null;
+  numberingScope?: string | null;
 };
 
 function mapInvoicedMetaRow(row: OrderInvoiceNumberRow): InvoicedOrderMeta {
@@ -89,6 +91,7 @@ function mapInvoicedMetaRow(row: OrderInvoiceNumberRow): InvoicedOrderMeta {
     archivedAt: row.archivedAt ?? null,
     replacesInvoiceId: row.replacesInvoiceId ?? null,
     lifecycleStatus: row.lifecycleStatus ?? (row.voidedAt ? "voided" : "issued"),
+    numberingScope: row.numberingScope ?? "live",
   };
 }
 
@@ -283,7 +286,7 @@ export async function getInvoicedMetaByOrderGids(
   let rows: OrderInvoiceNumberRow[];
   try {
     rows = await prisma.$queryRaw<OrderInvoiceNumberRow[]>`
-      SELECT id, "orderGid", "invoicedAt", "createdAt", "updatedAt", "documentNumber", sequence, "customerNote", terms, "voidedAt", "archivedAt", "replacesInvoiceId", "lifecycleStatus"
+      SELECT id, "orderGid", "invoicedAt", "createdAt", "updatedAt", "documentNumber", sequence, "customerNote", terms, "voidedAt", "archivedAt", "replacesInvoiceId", "lifecycleStatus", "numberingScope"
       FROM "OrderInvoiceStatus"
       WHERE shop = ${shop}
         AND "orderGid" IN (${Prisma.join(orderGids)})
@@ -318,7 +321,7 @@ export async function getAllInvoicedMeta(
   let rows: OrderInvoiceNumberRow[];
   try {
     rows = await prisma.$queryRaw<OrderInvoiceNumberRow[]>`
-      SELECT id, "orderGid", "invoicedAt", "createdAt", "updatedAt", "documentNumber", sequence, "customerNote", terms, "voidedAt", "archivedAt", "replacesInvoiceId", "lifecycleStatus"
+      SELECT id, "orderGid", "invoicedAt", "createdAt", "updatedAt", "documentNumber", sequence, "customerNote", terms, "voidedAt", "archivedAt", "replacesInvoiceId", "lifecycleStatus", "numberingScope"
       FROM "OrderInvoiceStatus"
       WHERE shop = ${shop}
       ORDER BY "createdAt" DESC
@@ -753,11 +756,24 @@ export async function markOrderInvoicedWithSnapshot(
             ? historical[historical.length - 1]!.id
             : null;
 
+        let numberingScope: "live" | "test" = "live";
+        try {
+          const {
+            getInvoiceNumberingMode,
+            numberingScopeForMode,
+          } = await import("./invoice-numbering-mode.server");
+          numberingScope = numberingScopeForMode(
+            await getInvoiceNumberingMode(shop),
+          );
+        } catch {
+          numberingScope = "live";
+        }
+
         await tx.$executeRaw`
           INSERT INTO "OrderInvoiceStatus" (
             id, shop, "orderGid", "invoicedAt", sequence, "documentNumber",
             "financialSnapshot", "snapshotCapturedAt", "lifecycleStatus",
-            "seriesKey", "replacesInvoiceId", "correctionReason",
+            "seriesKey", "numberingScope", "replacesInvoiceId", "correctionReason",
             "createdAt", "updatedAt"
           )
           VALUES (
@@ -771,6 +787,7 @@ export async function markOrderInvoicedWithSnapshot(
             CURRENT_TIMESTAMP,
             'issued',
             ${allocated.seriesKey},
+            ${numberingScope},
             ${replacesInvoiceId},
             ${options?.correctionReason ?? null},
             CURRENT_TIMESTAMP,

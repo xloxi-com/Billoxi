@@ -127,15 +127,18 @@ model OrderInvoiceStatus {
   correctionReason String?
   lifecycleStatus String   @default("issued")
   seriesKey      String?
+  /// live | test — persisted independently of the merchant UI mode.
+  numberingScope String   @default("live")
   /// Immutable financial snapshot captured when this invoice was issued.
   financialSnapshot Json?
   snapshotCapturedAt DateTime?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
-  @@unique([shop, documentNumber])
+  @@unique([shop, documentNumber, numberingScope])
   @@index([shop])
   @@index([shop, orderGid])
+  @@index([shop, numberingScope])
 }
 
 /// Durable invoice sequence high-water mark. Survives invoice deletion/void.
@@ -180,6 +183,8 @@ model DocumentNumberReservation {
   orderGid                   String?
   lifecycleStatus            String
   generation                 Int      @default(1)
+  /// live | test — matches issuance scope; independent of current UI mode.
+  numberingScope             String   @default("live")
   shopifyTestOrder           Boolean?
   protectedFinancialHistory  Boolean?
   unissued                   Boolean?
@@ -188,7 +193,27 @@ model DocumentNumberReservation {
   @@index([shop, documentType, documentNumber])
   @@index([shop, documentType, seriesKey, sequence])
   @@index([shop, documentType])
+  @@index([shop, documentType, numberingScope])
   @@index([documentId])
+}
+
+/// Shop-level LIVE vs TEST invoice numbering mode (server-enforced).
+model ShopInvoiceNumberingMode {
+  shop      String   @id
+  mode      String   @default("live")
+  updatedAt DateTime @updatedAt
+}
+
+/// Genuine auto-invoice events deferred while TEST mode is active.
+model PendingGenuineInvoiceEvent {
+  id        String   @id @default(cuid())
+  shop      String
+  orderGid  String
+  source    String
+  createdAt DateTime @default(now())
+
+  @@unique([shop, orderGid, source])
+  @@index([shop, createdAt])
 }
 
 /// Durable audit of explicit test numbering resets. Historical reservations stay.

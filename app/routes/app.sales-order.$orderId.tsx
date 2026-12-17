@@ -3051,6 +3051,13 @@ function SalesOrderDocumentPageInner() {
         </s-button>
       ) : null}
 
+      {isInvoice && data.order.numberingScope === "test" ? (
+        <s-banner tone="warning" heading="Test invoice">
+          TEST INVOICE — NOT A FINANCIAL DOCUMENT. Customer email and public
+          download links are blocked for this document.
+        </s-banner>
+      ) : null}
+
       {!isIssuedDocument ? (
         <div className="no-print" role="status" aria-live="polite">
           {revalidator.state !== "idle" ? (

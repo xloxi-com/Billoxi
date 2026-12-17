@@ -106,6 +106,11 @@ import {
   recoverInvoiceTestEvidenceFromShopify,
   resetVerifiedTestInvoiceNumbering,
 } from "../invoice-test-number-reset.server";
+import {
+  getInvoiceNumberingMode,
+  returnToLiveInvoiceNumberingMode,
+  countPendingGenuineInvoiceEvents,
+} from "../invoice-numbering-mode.server";
 import { DOCUMENT_NUMBER_TYPES, seriesKeyFromEntry } from "../transaction-number";
 import {
   GMAIL_SMTP_PRESET,
@@ -598,6 +603,9 @@ export async function loader({ request }: LoaderFunctionArgs) {
     numberSeries.invoice,
   );
   const invoiceTestReset = await evaluateInvoiceTestReset(session.shop);
+  const invoiceNumberingMode = await getInvoiceNumberingMode(session.shop);
+  const pendingGenuineInvoiceEvents =
+    await countPendingGenuineInvoiceEvents(session.shop);
   return {
     storeDetails,
     smtpSettings: redactSmtpPassword(smtpSettings),
@@ -608,6 +616,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
     nextPreviewByModule,
     reclaimableInvoiceSequence,
     invoiceTestReset,
+    invoiceNumberingMode,
+    pendingGenuineInvoiceEvents,
     invoiceDigitWidth,
     hasSmtpPassword: Boolean(smtpSettings.password),
     creditNoteSettings,
@@ -905,6 +915,76 @@ export async function action({ request }: ActionFunctionArgs) {
               ? error.message
               : "Could not recover invoice test evidence from Shopify.",
           invoiceTestReset: await evaluateInvoiceTestReset(session.shop),
+        },
+        { status: 400 },
+      );
+    }
+  }
+
+  if (intent === "return-to-live-numbering") {
+    try {
+      const result = await returnToLiveInvoiceNumberingMode(session.shop);
+      const numberSeries = await loadNumberSeriesForShop(session.shop);
+      const [
+        lastAllocatedSequence,
+        lastInvoiceSequence,
+        lastDraftSequence,
+        lastReturnSequence,
+        lastCreditNoteSequence,
+        lastPackingSlipSequence,
+        invoiceDigitWidth,
+        invoiceTestReset,
+        reclaimableInvoiceSequence,
+      ] = await Promise.all([
+        getLastAllocatedSequence(session.shop),
+        getLastInvoiceAllocatedSequence(session.shop),
+        getLastDraftAllocatedSequence(session.shop),
+        getLastReturnAllocatedSequence(session.shop),
+        getLastCreditNoteAllocatedSequence(session.shop),
+        getLastPackingSlipAllocatedSequence(session.shop),
+        getInvoiceNumberDigitWidth(session.shop),
+        evaluateInvoiceTestReset(session.shop),
+        getReclaimableInvoiceTailSequence(session.shop, numberSeries.invoice),
+      ]);
+      const nextPreviewByModule = {} as Record<NumberSeriesModuleId, string>;
+      for (const moduleId of DOCUMENT_NUMBER_TYPES) {
+        nextPreviewByModule[moduleId] = (
+          await peekNextDocumentNumber(
+            session.shop,
+            moduleId,
+            numberSeries[moduleId],
+          )
+        ).documentNumber;
+      }
+      return {
+        saved: true,
+        section: "number-series" as const,
+        returnedToLive: true,
+        invoiceNumberingMode: result.mode,
+        pendingGenuineInvoiceEvents: result.pendingGenuineEvents,
+        numberSeries,
+        lastAllocatedSequence,
+        lastAllocatedByModule: {
+          "sales-order": lastAllocatedSequence,
+          invoice: lastInvoiceSequence,
+          draft: lastDraftSequence,
+          return: lastReturnSequence,
+          "credit-note": lastCreditNoteSequence,
+          "packing-slip": lastPackingSlipSequence,
+        },
+        nextPreviewByModule,
+        reclaimableInvoiceSequence,
+        invoiceDigitWidth,
+        invoiceTestReset,
+      };
+    } catch (error) {
+      return Response.json(
+        {
+          saved: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Could not return to Live Mode.",
         },
         { status: 400 },
       );
@@ -1340,6 +1420,11 @@ export default function SettingsPage() {
     number | null
   >(data.reclaimableInvoiceSequence);
   const [invoiceTestReset, setInvoiceTestReset] = useState(data.invoiceTestReset);
+  const [invoiceNumberingMode, setInvoiceNumberingMode] = useState(
+    data.invoiceNumberingMode,
+  );
+  const [pendingGenuineInvoiceEvents, setPendingGenuineInvoiceEvents] =
+    useState(data.pendingGenuineInvoiceEvents);
   const [resetModalOpen, setResetModalOpen] = useState(false);
   const [invoiceDigitWidth, setInvoiceDigitWidth] = useState(
     data.invoiceDigitWidth,
@@ -1516,6 +1601,8 @@ export default function SettingsPage() {
   useEffect(() => {
     setSavedNumberSeries(data.numberSeries);
     setInvoiceTestReset(data.invoiceTestReset);
+    setInvoiceNumberingMode(data.invoiceNumberingMode);
+    setPendingGenuineInvoiceEvents(data.pendingGenuineInvoiceEvents);
     // Keep unsaved numbering edits across failed-save revalidates.
     if (isNumberSeriesDirtyRef.current) return;
     setNumberSeries(data.numberSeries);
@@ -1532,6 +1619,8 @@ export default function SettingsPage() {
     data.nextPreviewByModule,
     data.reclaimableInvoiceSequence,
     data.invoiceTestReset,
+    data.invoiceNumberingMode,
+    data.pendingGenuineInvoiceEvents,
     data.lastAllocatedSequence,
     data.lastAllocatedByModule,
     data.invoiceDigitWidth,
@@ -1688,6 +1777,21 @@ export default function SettingsPage() {
           fetcher.data.invoiceTestReset as typeof invoiceTestReset,
         );
       }
+      if (
+        "invoiceNumberingMode" in fetcher.data &&
+        (fetcher.data.invoiceNumberingMode === "live" ||
+          fetcher.data.invoiceNumberingMode === "test")
+      ) {
+        setInvoiceNumberingMode(fetcher.data.invoiceNumberingMode);
+      }
+      if (
+        "pendingGenuineInvoiceEvents" in fetcher.data &&
+        typeof fetcher.data.pendingGenuineInvoiceEvents === "number"
+      ) {
+        setPendingGenuineInvoiceEvents(
+          fetcher.data.pendingGenuineInvoiceEvents,
+        );
+      }
       if ("reset" in fetcher.data && fetcher.data.reset) {
         setResetModalOpen(false);
       }
@@ -1742,6 +1846,10 @@ export default function SettingsPage() {
               ? "Multi currency settings saved"
               : fetcher.data.section === "email-templates"
                 ? "Email templates saved"
+                : fetcher.data.section === "number-series" &&
+                    "returnedToLive" in fetcher.data &&
+                    fetcher.data.returnedToLive
+                  ? settingsT(language, "set.returnToLiveDone")
                 : fetcher.data.section === "number-series" &&
                     "reset" in fetcher.data &&
                     fetcher.data.reset
@@ -3434,7 +3542,8 @@ export default function SettingsPage() {
                                     )
                                   : settingsT(language, "set.resetProtected")}
                             </Text>
-                            {invoiceTestReset.testScopeActive ? (
+                            {invoiceNumberingMode === "test" ||
+                            invoiceTestReset.testScopeActive ? (
                               <Banner tone="success">
                                 <p>
                                   {settingsT(
@@ -3442,6 +3551,20 @@ export default function SettingsPage() {
                                     "set.testScopeActiveHelp",
                                   )}
                                 </p>
+                                {invoiceNumberingMode === "test" ? (
+                                  <p>
+                                    {settingsT(language, "set.modeTestActive")}
+                                    {pendingGenuineInvoiceEvents > 0
+                                      ? ` ${settingsT(
+                                          language,
+                                          "set.pendingGenuineCount",
+                                        ).replace(
+                                          "{count}",
+                                          String(pendingGenuineInvoiceEvents),
+                                        )}`
+                                      : ""}
+                                  </p>
+                                ) : null}
                               </Banner>
                             ) : null}
                             {!invoiceTestReset.eligible &&
@@ -3502,6 +3625,23 @@ export default function SettingsPage() {
                                     language,
                                     "set.recoverTestEvidence",
                                   )}
+                                </Button>
+                              ) : null}
+                              {invoiceNumberingMode === "test" ? (
+                                <Button
+                                  disabled={
+                                    isNumberSeriesDirty ||
+                                    isSaving ||
+                                    isPeekingSeries
+                                  }
+                                  onClick={() => {
+                                    fetcher.submit(
+                                      { intent: "return-to-live-numbering" },
+                                      { method: "post" },
+                                    );
+                                  }}
+                                >
+                                  {settingsT(language, "set.returnToLiveMode")}
                                 </Button>
                               ) : null}
                               <Button

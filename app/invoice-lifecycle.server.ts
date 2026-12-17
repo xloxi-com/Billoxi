@@ -28,6 +28,7 @@ export type InvoiceLifecycleRow = {
   replacesInvoiceId: string | null;
   correctionReason: string | null;
   lifecycleStatus: string | null;
+  numberingScope?: string | null;
 };
 
 export type InvoiceActionResult = {
@@ -199,7 +200,7 @@ export async function evaluateInvoiceNumberReuse(
 
 function isMissingLifecycleColumnError(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
-  return /column .*(archivedAt|lifecycleStatus|replacesInvoiceId).* does not exist/i.test(
+  return /column .*(archivedAt|lifecycleStatus|replacesInvoiceId|numberingScope).* does not exist/i.test(
     message,
   );
 }
@@ -222,7 +223,8 @@ export async function loadInvoicesForOrder(
       SELECT
         id, shop, "orderGid", "documentNumber", sequence, "invoicedAt",
         "createdAt", "updatedAt", "customerNote", terms, "voidedAt",
-        "archivedAt", "replacesInvoiceId", "correctionReason", "lifecycleStatus"
+        "archivedAt", "replacesInvoiceId", "correctionReason", "lifecycleStatus",
+        "numberingScope"
       FROM "OrderInvoiceStatus"
       WHERE shop = ${shop}
         AND "orderGid" = ${orderGid}
@@ -260,17 +262,33 @@ export async function loadInvoiceById(
   shop: string,
   invoiceId: string,
 ): Promise<InvoiceLifecycleRow | null> {
-  const rows = await prisma.$queryRaw<InvoiceLifecycleRow[]>`
-    SELECT
-      id, shop, "orderGid", "documentNumber", sequence, "invoicedAt",
-      "createdAt", "updatedAt", "customerNote", terms, "voidedAt",
-      "archivedAt", "replacesInvoiceId", "correctionReason", "lifecycleStatus"
-    FROM "OrderInvoiceStatus"
-    WHERE shop = ${shop}
-      AND id = ${invoiceId}
-    LIMIT 1
-  `;
-  return rows[0] ?? null;
+  try {
+    const rows = await prisma.$queryRaw<InvoiceLifecycleRow[]>`
+      SELECT
+        id, shop, "orderGid", "documentNumber", sequence, "invoicedAt",
+        "createdAt", "updatedAt", "customerNote", terms, "voidedAt",
+        "archivedAt", "replacesInvoiceId", "correctionReason", "lifecycleStatus",
+        "numberingScope"
+      FROM "OrderInvoiceStatus"
+      WHERE shop = ${shop}
+        AND id = ${invoiceId}
+      LIMIT 1
+    `;
+    return rows[0] ?? null;
+  } catch (error) {
+    if (!isMissingLifecycleColumnError(error)) throw error;
+    const rows = await prisma.$queryRaw<InvoiceLifecycleRow[]>`
+      SELECT
+        id, shop, "orderGid", "documentNumber", sequence, "invoicedAt",
+        "createdAt", "updatedAt", "customerNote", terms, "voidedAt",
+        "archivedAt", "replacesInvoiceId", "correctionReason", "lifecycleStatus"
+      FROM "OrderInvoiceStatus"
+      WHERE shop = ${shop}
+        AND id = ${invoiceId}
+      LIMIT 1
+    `;
+    return rows[0] ? { ...rows[0], numberingScope: "live" } : null;
+  }
 }
 
 export function pickCurrentInvoice(

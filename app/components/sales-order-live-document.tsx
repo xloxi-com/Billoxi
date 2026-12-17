@@ -464,13 +464,23 @@ export const SalesOrderLiveDocument = memo(function SalesOrderLiveDocument({
     }
   };
 
+  const testInvoiceBanner =
+    order.numberingScope === "test"
+      ? "TEST INVOICE — NOT A FINANCIAL DOCUMENT"
+      : null;
+
   return (
     <div
-      className={`live-document live-document--${styleName} live-document--logo-${logoPosition} live-document--meta-${metaStyle}${isPackingSlip ? " live-document--packing-slip" : ""}${isCreditNote ? " live-document--credit-note" : ""}`}
+      className={`live-document live-document--${styleName} live-document--logo-${logoPosition} live-document--meta-${metaStyle}${isPackingSlip ? " live-document--packing-slip" : ""}${isCreditNote ? " live-document--credit-note" : ""}${testInvoiceBanner ? " live-document--test-invoice" : ""}`}
       style={appearanceCssVars(
         settings.appearance ?? defaultTemplateAppearance,
       )}
     >
+      {testInvoiceBanner ? (
+        <div className="live-document__test-banner" role="status">
+          {testInvoiceBanner}
+        </div>
+      ) : null}
       <header className="live-document__header">
         {settings.header.showOrganization ? (
           <div className="live-document__organization">

@@ -800,16 +800,44 @@ export async function openInvoiceTestNumberingScope(
   const series = (await loadNumberSeriesForShop(shop)).invoice;
   const seriesKey = seriesKeyFromEntry(series);
   const start = startingSequence(series);
+  const { setInvoiceNumberingMode, getInvoiceNumberingMode } = await import(
+    "./invoice-numbering-mode.server"
+  );
+
+  // Re-enter an already sealed test generation without bumping again.
+  const existingMode = await getInvoiceNumberingMode(shop);
+  const stateProbe = await readDocumentNumberSeriesState(
+    shop,
+    "invoice",
+    seriesKey,
+  );
+  if (stateProbe.generation > 1 && existingMode !== "test") {
+    await setInvoiceNumberingMode(shop, "test");
+    const current = await loadNumberSeriesForShop(shop);
+    await saveNumberSeriesForShop(shop, {
+      ...current,
+      invoice: {
+        ...current.invoice,
+        startingNumber: series.startingNumber,
+        nextSequence:
+          typeof current.invoice.nextSequence === "number"
+            ? current.invoice.nextSequence
+            : start,
+      },
+    });
+    return evaluateInvoiceTestReset(shop);
+  }
 
   await withBoundedDatabaseRetry(() =>
     prisma.$transaction(async (tx) => {
       await acquireDocumentNumberLock(tx, shop, "invoice", seriesKey);
       const eligibility = await evaluateInvoiceTestReset(shop, tx);
-      if (!eligibility.canOpenTestScope) {
+      if (!eligibility.canOpenTestScope && !eligibility.eligible) {
+        throw new Error(eligibility.reason);
+      }
+      if (eligibility.eligible && !eligibility.canOpenTestScope) {
         throw new Error(
-          eligibility.eligible
-            ? "Use Reset Test Numbering for the current eligible test scope."
-            : eligibility.reason,
+          "Use Reset Test Numbering for the current eligible test scope.",
         );
       }
 
@@ -821,7 +849,7 @@ export async function openInvoiceTestNumberingScope(
       );
       if (state.generation > 1) {
         throw new Error(
-          "An INV- test numbering scope is already active on this shop.",
+          "An INV- test numbering scope is already sealed. Switch to Test Mode instead.",
         );
       }
 
@@ -834,6 +862,8 @@ export async function openInvoiceTestNumberingScope(
       );
     }),
   );
+
+  await setInvoiceNumberingMode(shop, "test");
 
   const current = await loadNumberSeriesForShop(shop);
   await saveNumberSeriesForShop(shop, {
@@ -887,6 +917,11 @@ export async function resetVerifiedTestInvoiceNumbering(
       state,
     );
   }));
+
+  const { setInvoiceNumberingMode } = await import(
+    "./invoice-numbering-mode.server"
+  );
+  await setInvoiceNumberingMode(shop, "test");
 
   const current = await loadNumberSeriesForShop(shop);
   await saveNumberSeriesForShop(shop, {

@@ -165,10 +165,27 @@ async function issueInvoiceFromCurrentSalesOrderOnce(args: {
   }
 
   assertInvoiceDocumentIssuable(current);
+
+  const { assertInvoiceIssuanceAllowed } = await import(
+    "./invoice-numbering-mode.server"
+  );
+  const issuanceGate = await assertInvoiceIssuanceAllowed({
+    shop,
+    orderGid,
+    admin: args.admin,
+    automatic: args.automatic === true,
+    source: args.automatic === true ? "automatic" : "manual",
+    clientClaimedTestOrder: current.shopifyTestOrder,
+  });
+
   const snapshot = captureInvoiceFinancialSnapshot({
     shop,
     orderGid,
-    document: current,
+    document: {
+      ...current,
+      // Server-verified Order.test wins; never trust spoofed client flags.
+      shopifyTestOrder: issuanceGate.shopifyTestOrder,
+    },
   });
 
   const documentNumber = await markOrderInvoicedWithSnapshot(
@@ -259,13 +276,26 @@ export async function loadIssuedInvoiceDocument(
     });
   }
   const rendered = applyInvoiceFinancialSnapshot(live, snapshot);
-  if (!requested?.id) return rendered;
+  const scoped: SalesOrderDocumentData = {
+    ...rendered,
+    numberingScope:
+      requested?.numberingScope === "test"
+        ? "test"
+        : rendered.numberingScope === "test"
+          ? "test"
+          : "live",
+    shopifyTestOrder:
+      requested?.numberingScope === "test"
+        ? true
+        : rendered.shopifyTestOrder,
+  };
+  if (!requested?.id) return scoped;
   const { invoiceCreditedAmount } = await import("./invoice-lifecycle.server");
   const { applyIssuedCreditNotesToOutstanding } = await import(
     "./invoice-financial-snapshot"
   );
   const credited = await invoiceCreditedAmount(options.shop, requested.id);
-  return applyIssuedCreditNotesToOutstanding(rendered, credited, snapshot);
+  return applyIssuedCreditNotesToOutstanding(scoped, credited, snapshot);
 }
 
 export async function loadIssuedCreditNoteDocument(

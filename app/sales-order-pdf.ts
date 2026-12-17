@@ -846,6 +846,21 @@ async function buildSalesOrderVectorPdf({
   pdf.setFillColor(bgR, bgG, bgB);
   pdf.rect(0, 0, pageWidth, pageHeight, "F");
 
+  if (order.numberingScope === "test") {
+    const banner = "TEST INVOICE — NOT A FINANCIAL DOCUMENT";
+    const bannerH = emMm(sizeBody, 2.2);
+    pdf.setFillColor(255, 244, 206);
+    pdf.setDrawColor(138, 97, 22);
+    pdf.setLineWidth(0.35);
+    pdf.rect(margin.left, y, contentWidth, bannerH, "FD");
+    setFont("bold", sizeBody);
+    pdf.setTextColor(74, 50, 0);
+    pdf.text(banner, margin.left + contentWidth / 2, y + bannerH * 0.62, {
+      align: "center",
+    });
+    y += bannerH + emMm(sizeBody, 0.55);
+  }
+
   // Header: organization + title (CSS gap 0.28em, margin-bottom 2.75em)
   const headerTop = y;
   let leftY = y + lineStep(sizeOrg) * 0.75;

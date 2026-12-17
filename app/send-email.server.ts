@@ -122,6 +122,28 @@ export async function sendDocumentEmail(args: {
     return { ok: false, error: "No customer email on this order" };
   }
 
+  if (args.documentKind === "invoice") {
+    const { isTestScopedInvoice } = await import(
+      "./invoice-numbering-mode.server"
+    );
+    const orderGid = args.orderId.includes("gid://")
+      ? args.orderId
+      : `gid://shopify/Order/${args.orderId}`;
+    const isTest = await isTestScopedInvoice({
+      shop: args.shop,
+      invoiceId: args.invoiceId,
+      orderGid,
+      documentNumber: args.documentNumber || null,
+    });
+    if (isTest) {
+      return {
+        ok: false,
+        error:
+          "Test invoices cannot be emailed to customers. They are not financial documents.",
+      };
+    }
+  }
+
   if (!(await shopHasCapability(args.shop, "smtp"))) {
     return {
       ok: false,

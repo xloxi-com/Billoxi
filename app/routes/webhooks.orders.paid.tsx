@@ -1,6 +1,7 @@
 import type { ActionFunctionArgs } from "react-router";
 import { authenticate, unauthenticated } from "../shopify.server";
 import { assertValidShopifyWebhookHmac } from "../webhook-hmac.server";
+import { InvoiceIssuanceError } from "../invoice-financial-snapshot";
 import { issueInvoiceFromCurrentSalesOrder } from "../invoice-issuance.server";
 import { invalidateCurrentOrderViews } from "../webhook-order-invalidation.server";
 import { loadInvoiceSettingsForShop } from "../shop-settings.server";
@@ -75,6 +76,16 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       `orders/paid: auto-invoiced ${orderGid} → ${documentNumber || "(existing)"}`,
     );
   } catch (error) {
+    if (
+      error instanceof InvoiceIssuanceError &&
+      error.code === "genuine-deferred-in-test-mode"
+    ) {
+      // Acknowledge webhook; pending genuine event is preserved for Live Mode.
+      console.log(
+        `orders/paid: deferred genuine auto-invoice while Test Mode active → ${orderGid}`,
+      );
+      return new Response();
+    }
     console.error("orders/paid: auto-invoice failed", { shop, orderGid, error });
     throw error;
   }

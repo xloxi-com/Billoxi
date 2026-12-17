@@ -225,7 +225,23 @@ export async function recoverDocumentNumberFloor(
     seriesKey,
     db,
   );
-  const isolatedGeneration = seriesState.generation > 1;
+  let numberingMode: "live" | "test" = "live";
+  if (documentType === "invoice") {
+    try {
+      const { getInvoiceNumberingMode } = await import(
+        "./invoice-numbering-mode.server"
+      );
+      numberingMode = await getInvoiceNumberingMode(shop);
+    } catch {
+      numberingMode = seriesState.generation > 1 ? "test" : "live";
+    }
+  }
+  // TEST mode uses the isolated active floor. LIVE mode always uses the
+  // permanent live high-water — even after a sealed test generation exists.
+  const isolatedGeneration =
+    documentType === "invoice"
+      ? numberingMode === "test"
+      : seriesState.generation > 1;
 
   const highWaterRows = isolatedGeneration
     ? [{ lastAllocatedSequence: seriesState.activeLastAllocatedSequence }]
@@ -243,15 +259,26 @@ export async function recoverDocumentNumberFloor(
               AND "documentType" = ${documentType}
               AND "seriesKey" = ${seriesKey}
               AND generation = ${seriesState.generation}
+              AND COALESCE("numberingScope", 'live') = 'test'
           `
-        : db.$queryRaw<
-            Array<{ sequence: number | null; documentNumber: string | null }>
-          >`
-            SELECT sequence, "documentNumber"
-            FROM "DocumentNumberReservation"
-            WHERE shop = ${shop}
-              AND "documentType" = ${documentType}
-          `,
+        : documentType === "invoice"
+          ? db.$queryRaw<
+              Array<{ sequence: number | null; documentNumber: string | null }>
+            >`
+              SELECT sequence, "documentNumber"
+              FROM "DocumentNumberReservation"
+              WHERE shop = ${shop}
+                AND "documentType" = ${documentType}
+                AND COALESCE("numberingScope", 'live') = 'live'
+            `
+          : db.$queryRaw<
+              Array<{ sequence: number | null; documentNumber: string | null }>
+            >`
+              SELECT sequence, "documentNumber"
+              FROM "DocumentNumberReservation"
+              WHERE shop = ${shop}
+                AND "documentType" = ${documentType}
+            `,
     [],
   );
 
@@ -260,14 +287,24 @@ export async function recoverDocumentNumberFloor(
   // reservations (+ post-reset events for invoices below).
   const documentRows = isolatedGeneration
     ? []
-    : await db.$queryRawUnsafe<
-        Array<{ sequence: number | null; documentNumber: string | null }>
-      >(
-        `SELECT ${table.sequenceColumn} AS sequence, ${table.numberColumn} AS "documentNumber"
+    : documentType === "invoice"
+      ? await db.$queryRawUnsafe<
+          Array<{ sequence: number | null; documentNumber: string | null }>
+        >(
+          `SELECT ${table.sequenceColumn} AS sequence, ${table.numberColumn} AS "documentNumber"
+     FROM ${table.table}
+     WHERE shop = $1
+       AND COALESCE("numberingScope", 'live') = 'live'`,
+          shop,
+        )
+      : await db.$queryRawUnsafe<
+          Array<{ sequence: number | null; documentNumber: string | null }>
+        >(
+          `SELECT ${table.sequenceColumn} AS sequence, ${table.numberColumn} AS "documentNumber"
      FROM ${table.table}
      WHERE shop = $1`,
-        shop,
-      );
+          shop,
+        );
 
   let documentLast: number | null = null;
   const numbers: string[] = [];
@@ -304,10 +341,16 @@ export async function recoverDocumentNumberFloor(
         )
       : [];
     const resetAt = resetRows[0]?.createdAt ?? null;
-    const eventRows = await readRows(
-      () =>
-        resetAt
-          ? db.$queryRaw<Array<{ documentNumber: string | null }>>`
+    // Live mode with a sealed test generation must not let test event log
+    // numbers raise the protected live floor.
+    const skipBroadLiveEventScan =
+      !isolatedGeneration && seriesState.generation > 1;
+    const eventRows = skipBroadLiveEventScan
+      ? []
+      : await readRows(
+          () =>
+            resetAt
+              ? db.$queryRaw<Array<{ documentNumber: string | null }>>`
               SELECT DISTINCT "documentNumber"
               FROM "DocumentEventLog"
               WHERE shop = ${shop}
@@ -315,15 +358,15 @@ export async function recoverDocumentNumberFloor(
                 AND "documentNumber" IS NOT NULL
                 AND "createdAt" >= ${resetAt}
             `
-          : db.$queryRaw<Array<{ documentNumber: string | null }>>`
+              : db.$queryRaw<Array<{ documentNumber: string | null }>>`
               SELECT DISTINCT "documentNumber"
               FROM "DocumentEventLog"
               WHERE shop = ${shop}
                 AND "documentKind" = 'invoice'
                 AND "documentNumber" IS NOT NULL
             `,
-      [],
-    );
+          [],
+        );
     eventLast = highestParsedInvoiceSequence(
       eventRows
         .map((row) => row.documentNumber)
@@ -551,6 +594,49 @@ async function persistHighWater(
     seriesKey,
     tx,
   );
+  let invoiceMode: "live" | "test" = "live";
+  if (documentType === "invoice") {
+    try {
+      const { getInvoiceNumberingMode } = await import(
+        "./invoice-numbering-mode.server"
+      );
+      invoiceMode = await getInvoiceNumberingMode(shop);
+    } catch {
+      invoiceMode = state.generation > 1 ? "test" : "live";
+    }
+  }
+  const testScopedInvoice = documentType === "invoice" && invoiceMode === "test";
+
+  if (testScopedInvoice) {
+    // Test allocations advance only the isolated active floor — never the
+    // permanent live high-water or legacy InvoiceNumberHighWater.
+    await tx.$executeRaw`
+      INSERT INTO "DocumentNumberHighWater" (
+        id, shop, "documentType", "seriesKey", "lastAllocatedSequence",
+        generation, "activeLastAllocatedSequence", "createdAt", "updatedAt"
+      )
+      VALUES (
+        ${randomUUID()},
+        ${shop},
+        ${documentType},
+        ${seriesKey},
+        ${state.lastAllocatedSequence ?? 0},
+        ${state.generation},
+        ${sequence},
+        CURRENT_TIMESTAMP,
+        CURRENT_TIMESTAMP
+      )
+      ON CONFLICT ("shop", "documentType", "seriesKey") DO UPDATE
+      SET
+        "activeLastAllocatedSequence" = GREATEST(
+          COALESCE("DocumentNumberHighWater"."activeLastAllocatedSequence", 0),
+          EXCLUDED."activeLastAllocatedSequence"
+        ),
+        "updatedAt" = CURRENT_TIMESTAMP
+    `;
+    return;
+  }
+
   await tx.$executeRaw`
     INSERT INTO "DocumentNumberHighWater" (
       id, shop, "documentType", "seriesKey", "lastAllocatedSequence",
@@ -608,16 +694,26 @@ async function claimedNumberExists(
   shop: string,
   documentType: NumberSeriesModuleId,
   documentNumber: string,
+  numberingScope: "live" | "test" = "live",
 ): Promise<boolean> {
   const reserved = await readRows(
     () =>
-      db.$queryRaw<Array<{ lifecycleStatus: string }>>`
-        SELECT "lifecycleStatus"
-        FROM "DocumentNumberReservation"
-        WHERE shop = ${shop}
-          AND "documentType" = ${documentType}
-          AND "documentNumber" = ${documentNumber}
-      `,
+      documentType === "invoice"
+        ? db.$queryRaw<Array<{ lifecycleStatus: string }>>`
+            SELECT "lifecycleStatus"
+            FROM "DocumentNumberReservation"
+            WHERE shop = ${shop}
+              AND "documentType" = ${documentType}
+              AND "documentNumber" = ${documentNumber}
+              AND COALESCE("numberingScope", 'live') = ${numberingScope}
+          `
+        : db.$queryRaw<Array<{ lifecycleStatus: string }>>`
+            SELECT "lifecycleStatus"
+            FROM "DocumentNumberReservation"
+            WHERE shop = ${shop}
+              AND "documentType" = ${documentType}
+              AND "documentNumber" = ${documentNumber}
+          `,
     [],
   );
   if (reserved.some((row) => isClaimedDocumentNumberStatus(row.lifecycleStatus))) {
@@ -625,6 +721,20 @@ async function claimedNumberExists(
   }
 
   const table = DOCUMENT_TABLES[documentType];
+  if (documentType === "invoice") {
+    const existing = await db.$queryRawUnsafe<Array<{ documentNumber: string }>>(
+      `SELECT ${table.numberColumn} AS "documentNumber"
+       FROM ${table.table}
+       WHERE shop = $1
+         AND ${table.numberColumn} = $2
+         AND COALESCE("numberingScope", 'live') = $3
+       LIMIT 1`,
+      shop,
+      documentNumber,
+      numberingScope,
+    );
+    return Boolean(existing[0]);
+  }
   const existing = await db.$queryRawUnsafe<Array<{ documentNumber: string }>>(
     `SELECT ${table.numberColumn} AS "documentNumber"
      FROM ${table.table}
@@ -671,6 +781,20 @@ export async function reserveDocumentNumber(
         )
       : null;
 
+  let numberingScope: "live" | "test" = "live";
+  if (args.documentType === "invoice") {
+    try {
+      const { getInvoiceNumberingMode, numberingScopeForMode } = await import(
+        "./invoice-numbering-mode.server"
+      );
+      numberingScope = numberingScopeForMode(
+        await getInvoiceNumberingMode(args.shop),
+      );
+    } catch {
+      numberingScope = "live";
+    }
+  }
+
   let sequence: number;
   let documentNumber: string;
   if (args.manualNumber?.trim()) {
@@ -681,7 +805,15 @@ export async function reserveDocumentNumber(
       resolveNumberSeriesNextSequence(resolved, floor.lastAllocatedSequence);
     const allowedTail =
       reclaimable != null && parsed?.sequence === reclaimable;
-    if (await claimedNumberExists(tx, args.shop, args.documentType, documentNumber)) {
+    if (
+      await claimedNumberExists(
+        tx,
+        args.shop,
+        args.documentType,
+        documentNumber,
+        numberingScope,
+      )
+    ) {
       throw new Error(`Document number ${documentNumber} is already used`);
     }
     if (
@@ -701,7 +833,15 @@ export async function reserveDocumentNumber(
     );
     sequence = next.sequence;
     documentNumber = next.documentNumber;
-    if (await claimedNumberExists(tx, args.shop, args.documentType, documentNumber)) {
+    if (
+      await claimedNumberExists(
+        tx,
+        args.shop,
+        args.documentType,
+        documentNumber,
+        numberingScope,
+      )
+    ) {
       throw new Error(`Document number ${documentNumber} is already used`);
     }
   }
@@ -715,7 +855,8 @@ export async function reserveDocumentNumber(
   await tx.$executeRaw`
     INSERT INTO "DocumentNumberReservation" (
       id, shop, "documentType", "seriesKey", sequence, "documentNumber",
-      "documentId", "orderGid", "lifecycleStatus", generation, "allocatedAt"
+      "documentId", "orderGid", "lifecycleStatus", generation, "numberingScope",
+      "allocatedAt"
     )
     VALUES (
       ${randomUUID()},
@@ -728,6 +869,7 @@ export async function reserveDocumentNumber(
       ${args.orderGid ?? null},
       ${args.lifecycleStatus ?? "issued"},
       ${generationState.generation},
+      ${numberingScope},
       CURRENT_TIMESTAMP
     )
   `;

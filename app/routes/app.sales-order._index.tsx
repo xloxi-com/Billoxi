@@ -204,6 +204,13 @@ function documentStatusDisplay(
       progress: "complete",
     };
   }
+  if (listMode === "invoice" && order.invoiceNumberingScope === "test") {
+    return {
+      label: "TEST INVOICE",
+      tone: "warning",
+      progress: "incomplete",
+    };
+  }
   // Credit-note void is an app lifecycle status — only on the CN list.
   // Never override invoice status with a voided credit note.
   if (listMode === "credit-note" && order.creditNoteVoided) {
@@ -3243,7 +3250,11 @@ export default function SalesOrderPage() {
                         : isDraftList
                           ? order.draftNumber || "—"
                           : isInvoiceList
-                            ? order.invoiceNumber || order.salesOrderNumber || "—"
+                            ? `${order.invoiceNumber || order.salesOrderNumber || "—"}${
+                                order.invoiceNumberingScope === "test"
+                                  ? " · TEST"
+                                  : ""
+                              }`
                             : order.salesOrderNumber || "—"}
                 </Text>
               </Link>
@@ -3295,7 +3306,11 @@ export default function SalesOrderPage() {
                 variant="bodyMd"
                 tone={order.invoiceNumber ? undefined : "subdued"}
               >
-                {order.invoiceNumber || "—"}
+                {order.invoiceNumber
+                  ? `${order.invoiceNumber}${
+                      order.invoiceNumberingScope === "test" ? " · TEST" : ""
+                    }`
+                  : "—"}
               </Text>
             </IndexTable.Cell>
           );

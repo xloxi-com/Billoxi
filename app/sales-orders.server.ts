@@ -160,6 +160,8 @@ export type SalesOrderRow = {
   invoiceId: string;
   invoiceVoided: boolean;
   invoiceArchived: boolean;
+  /** Persisted issuance scope for list/PDF identification. */
+  invoiceNumberingScope?: "live" | "test" | null;
   paymentStatus: string;
   paymentStatusKey: string;
   fulfillmentStatus: string;
@@ -1004,6 +1006,7 @@ function toRow(
     invoiceId: "",
     invoiceArchived: false,
     invoiceVoided,
+    invoiceNumberingScope: null,
     paymentStatus: formatPaymentStatus(order.displayFinancialStatus),
     paymentStatusKey: (order.displayFinancialStatus || "").toUpperCase(),
     fulfillmentStatus: formatFulfillmentStatus(order.displayFulfillmentStatus),
@@ -1641,6 +1644,8 @@ export async function loadSalesOrdersPage(
         );
         row.invoiceId = meta?.id || "";
         row.invoiceArchived = false;
+        row.invoiceNumberingScope =
+          meta?.numberingScope === "test" ? "test" : meta ? "live" : null;
         return row;
       }),
       pageInfo,

@@ -618,6 +618,8 @@ export type SalesOrderDocumentData = {
   financialStatus?: string | null;
   /** Shopify Order.test. Used only as server-side test-invoice evidence. */
   shopifyTestOrder?: boolean | null;
+  /** Persisted issuance scope — independent of the merchant UI mode. */
+  numberingScope?: "live" | "test" | null;
   currencyCode: string;
   /** Grouped tax rows for the optional tax summary table. */
   taxSummary: Array<{
