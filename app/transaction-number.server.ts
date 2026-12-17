@@ -4,6 +4,7 @@ import { Prisma } from "@prisma/client";
 import prisma from "./db.server";
 import {
   formatNumberSeriesValue,
+  normalizeNumberSeries,
   parseNumberSeriesDigits,
   resolveNumberSeriesNextSequence,
   widenStartingNumberPad,
@@ -12,7 +13,10 @@ import {
 } from "./number-series";
 import { highestParsedInvoiceSequence } from "./invoice-number-high-water";
 import {
+  defaultNextSequence,
   documentNumberLockKey,
+  isAdvancedSequenceFloor,
+  isClaimedDocumentNumberStatus,
   maxProtectedSequence,
   seriesKeyFromEntry,
   type DocumentNumberLifecycleStatus,
@@ -81,6 +85,56 @@ async function readRows<T>(
   }
 }
 
+async function readStoredSeriesEntry(
+  shop: string,
+  documentType: NumberSeriesModuleId,
+  db: QueryClient,
+): Promise<NumberSeriesEntry | null> {
+  const rows = await readRows(
+    () =>
+      db.$queryRaw<Array<{ numberSeries: unknown }>>`
+        SELECT "numberSeries"
+        FROM "ShopSettings"
+        WHERE shop = ${shop}
+        LIMIT 1
+      `,
+    [],
+  );
+  if (!rows[0]) return null;
+  return normalizeNumberSeries(rows[0].numberSeries)[documentType];
+}
+
+function mergeSeriesEntry(
+  passed: NumberSeriesEntry,
+  stored: NumberSeriesEntry | null,
+): NumberSeriesEntry {
+  if (!stored) return passed;
+  return {
+    prefix: passed.prefix ?? stored.prefix,
+    startingNumber: passed.startingNumber || stored.startingNumber,
+    suffix: passed.suffix ?? stored.suffix ?? "",
+    entryMode: passed.entryMode ?? stored.entryMode,
+    nextSequence:
+      typeof passed.nextSequence === "number"
+        ? passed.nextSequence
+        : stored.nextSequence,
+  };
+}
+
+export async function acquireDocumentNumberLock(
+  tx: Tx,
+  shop: string,
+  documentType: NumberSeriesModuleId,
+  seriesKey: string,
+): Promise<void> {
+  const lockRows = await tx.$queryRaw<Array<{ locked: boolean }>>`
+    SELECT pg_try_advisory_xact_lock(hashtext(${documentNumberLockKey(shop, documentType, seriesKey)})) AS locked
+  `;
+  if (!lockRows[0]?.locked) {
+    throw new RetryableDatabaseError("advisory lock busy");
+  }
+}
+
 export async function recoverDocumentNumberFloor(
   shop: string,
   documentType: NumberSeriesModuleId,
@@ -127,18 +181,17 @@ export async function recoverDocumentNumberFloor(
 
   let documentLast: number | null = null;
   const numbers: string[] = [];
+  const prefix = entry.prefix ?? "";
+  const suffix = entry.suffix ?? "";
   for (const row of [...documentRows, ...reservationRows]) {
-    if (row.documentNumber) numbers.push(row.documentNumber);
-    const parsed = row.documentNumber
-      ? parseNumberSeriesDigits(row.documentNumber, entry)
-      : null;
+    if (!row.documentNumber) continue;
+    if (prefix && !row.documentNumber.startsWith(prefix)) continue;
+    if (suffix && !row.documentNumber.endsWith(suffix)) continue;
+    numbers.push(row.documentNumber);
+    const parsed = parseNumberSeriesDigits(row.documentNumber, entry);
     if (parsed) {
       documentLast = maxProtectedSequence(documentLast, parsed.sequence);
-    } else if (
-      typeof row.sequence === "number" &&
-      row.documentNumber &&
-      row.documentNumber.startsWith(entry.prefix ?? "")
-    ) {
+    } else if (typeof row.sequence === "number") {
       documentLast = maxProtectedSequence(documentLast, row.sequence);
     }
   }
@@ -157,30 +210,35 @@ export async function recoverDocumentNumberFloor(
       [],
     );
     eventLast = highestParsedInvoiceSequence(
-      eventRows.map((row) => row.documentNumber),
+      eventRows
+        .map((row) => row.documentNumber)
+        .filter((documentNumber) => {
+          const value = documentNumber?.trim() || "";
+          if (!value) return false;
+          if (prefix && !value.startsWith(prefix)) return false;
+          if (suffix && !value.endsWith(suffix)) return false;
+          return true;
+        }),
       entry,
     ).last;
 
-    const legacyHighWater = await readRows(
-      () =>
-        db.$queryRaw<Array<{ lastAllocatedSequence: number | null }>>`
-          SELECT "lastAllocatedSequence"
-          FROM "InvoiceNumberHighWater"
-          WHERE shop = ${shop}
-          LIMIT 1
-        `,
-      [],
-    );
-    documentLast = maxProtectedSequence(
-      documentLast,
-      legacyHighWater[0]?.lastAllocatedSequence ?? null,
-    );
+    if ((entry.prefix ?? "") === "INV-") {
+      const legacyHighWater = await readRows(
+        () =>
+          db.$queryRaw<Array<{ lastAllocatedSequence: number | null }>>`
+            SELECT "lastAllocatedSequence"
+            FROM "InvoiceNumberHighWater"
+            WHERE shop = ${shop}
+            LIMIT 1
+          `,
+        [],
+      );
+      documentLast = maxProtectedSequence(
+        documentLast,
+        legacyHighWater[0]?.lastAllocatedSequence ?? null,
+      );
+    }
   }
-
-  const seriesLast =
-    typeof entry.nextSequence === "number" && entry.nextSequence > 0
-      ? Math.floor(entry.nextSequence) - 1
-      : null;
 
   const parsed = highestParsedInvoiceSequence(numbers, entry);
   const lastAllocatedSequence = maxProtectedSequence(
@@ -188,7 +246,6 @@ export async function recoverDocumentNumberFloor(
     documentLast,
     parsed.last,
     eventLast,
-    seriesLast,
   );
 
   return {
@@ -198,17 +255,74 @@ export async function recoverDocumentNumberFloor(
   };
 }
 
-export async function peekNextDocumentNumber(
+async function findReclaimableInvoiceTailSequence(
   shop: string,
-  documentType: NumberSeriesModuleId,
   entry: NumberSeriesEntry,
-  db: QueryClient = prisma,
-): Promise<{ sequence: number; documentNumber: string; lastAllocatedSequence: number | null }> {
-  const floor = await recoverDocumentNumberFloor(shop, documentType, entry, db);
-  const sequence = resolveNumberSeriesNextSequence(
-    entry,
-    floor.lastAllocatedSequence,
+  historicalLast: number | null,
+  db: QueryClient,
+): Promise<number | null> {
+  if (historicalLast == null) return null;
+  if (
+    isAdvancedSequenceFloor(
+      entry.nextSequence,
+      entry.startingNumber,
+      historicalLast,
+    )
+  ) {
+    return null;
+  }
+
+  const seriesKey = seriesKeyFromEntry(entry);
+  const released = await readRows(
+    () =>
+      db.$queryRaw<
+        Array<{
+          sequence: number;
+          documentNumber: string;
+          lifecycleStatus: string;
+        }>
+      >`
+        SELECT sequence, "documentNumber", "lifecycleStatus"
+        FROM "DocumentNumberReservation"
+        WHERE shop = ${shop}
+          AND "documentType" = 'invoice'
+          AND "seriesKey" = ${seriesKey}
+          AND sequence = ${historicalLast}
+          AND "lifecycleStatus" = 'released'
+        ORDER BY "allocatedAt" DESC
+        LIMIT 1
+      `,
+    [],
   );
+  if (!released[0]) return null;
+
+  const claimed = await readRows(
+    () =>
+      db.$queryRaw<Array<{ id: string; lifecycleStatus: string }>>`
+        SELECT id, "lifecycleStatus"
+        FROM "DocumentNumberReservation"
+        WHERE shop = ${shop}
+          AND "documentType" = 'invoice'
+          AND "documentNumber" = ${released[0]!.documentNumber}
+      `,
+    [],
+  );
+  if (claimed.some((row) => isClaimedDocumentNumberStatus(row.lifecycleStatus))) {
+    return null;
+  }
+
+  const live = await db.$queryRaw<Array<{ id: string }>>`
+    SELECT id
+    FROM "OrderInvoiceStatus"
+    WHERE shop = ${shop}
+      AND "documentNumber" = ${released[0]!.documentNumber}
+    LIMIT 1
+  `;
+  if (live[0]) return null;
+  return released[0].sequence;
+}
+
+function formatAllocatedNumber(entry: NumberSeriesEntry, sequence: number) {
   const digitWidth = Math.max(
     entry.startingNumber.replace(/\D/g, "").length,
     String(sequence).length,
@@ -218,11 +332,55 @@ export async function peekNextDocumentNumber(
     ...entry,
     startingNumber: widenStartingNumberPad(entry.startingNumber, digitWidth),
   };
+  return formatNumberSeriesValue(padded, sequence);
+}
+
+export async function peekNextDocumentNumber(
+  shop: string,
+  documentType: NumberSeriesModuleId,
+  entry: NumberSeriesEntry,
+  db: QueryClient = prisma,
+): Promise<{ sequence: number; documentNumber: string; lastAllocatedSequence: number | null }> {
+  const resolved = mergeSeriesEntry(
+    entry,
+    await readStoredSeriesEntry(shop, documentType, db),
+  );
+  const floor = await recoverDocumentNumberFloor(shop, documentType, resolved, db);
+  const reclaimable =
+    documentType === "invoice"
+      ? await findReclaimableInvoiceTailSequence(
+          shop,
+          resolved,
+          floor.lastAllocatedSequence,
+          db,
+        )
+      : null;
+  const sequence =
+    reclaimable ??
+    resolveNumberSeriesNextSequence(resolved, floor.lastAllocatedSequence);
   return {
     sequence,
-    documentNumber: formatNumberSeriesValue(padded, sequence),
+    documentNumber: formatAllocatedNumber(resolved, sequence),
     lastAllocatedSequence: floor.lastAllocatedSequence,
   };
+}
+
+export async function getReclaimableInvoiceTailSequence(
+  shop: string,
+  entry?: NumberSeriesEntry,
+): Promise<number | null> {
+  const stored = await readStoredSeriesEntry(shop, "invoice", prisma);
+  const resolved = mergeSeriesEntry(
+    entry ?? stored ?? { prefix: "INV-", startingNumber: "0001", suffix: "" },
+    stored,
+  );
+  const floor = await recoverDocumentNumberFloor(shop, "invoice", resolved);
+  return findReclaimableInvoiceTailSequence(
+    shop,
+    resolved,
+    floor.lastAllocatedSequence,
+    prisma,
+  );
 }
 
 async function persistHighWater(
@@ -277,6 +435,39 @@ async function persistHighWater(
   }
 }
 
+async function claimedNumberExists(
+  db: QueryClient,
+  shop: string,
+  documentType: NumberSeriesModuleId,
+  documentNumber: string,
+): Promise<boolean> {
+  const reserved = await readRows(
+    () =>
+      db.$queryRaw<Array<{ lifecycleStatus: string }>>`
+        SELECT "lifecycleStatus"
+        FROM "DocumentNumberReservation"
+        WHERE shop = ${shop}
+          AND "documentType" = ${documentType}
+          AND "documentNumber" = ${documentNumber}
+      `,
+    [],
+  );
+  if (reserved.some((row) => isClaimedDocumentNumberStatus(row.lifecycleStatus))) {
+    return true;
+  }
+
+  const table = DOCUMENT_TABLES[documentType];
+  const existing = await db.$queryRawUnsafe<Array<{ documentNumber: string }>>(
+    `SELECT ${table.numberColumn} AS "documentNumber"
+     FROM ${table.table}
+     WHERE shop = $1 AND ${table.numberColumn} = $2
+     LIMIT 1`,
+    shop,
+    documentNumber,
+  );
+  return Boolean(existing[0]);
+}
+
 export async function reserveDocumentNumber(
   tx: Tx,
   args: {
@@ -289,42 +480,47 @@ export async function reserveDocumentNumber(
     lifecycleStatus?: DocumentNumberLifecycleStatus;
   },
 ): Promise<{ sequence: number; documentNumber: string; seriesKey: string }> {
-  const seriesKey = seriesKeyFromEntry(args.entry);
-  const lockRows = await tx.$queryRaw<Array<{ locked: boolean }>>`
-    SELECT pg_try_advisory_xact_lock(hashtext(${documentNumberLockKey(args.shop, args.documentType, seriesKey)})) AS locked
-  `;
-  if (!lockRows[0]?.locked) {
-    throw new RetryableDatabaseError("advisory lock busy");
-  }
+  const resolved = mergeSeriesEntry(
+    args.entry,
+    await readStoredSeriesEntry(args.shop, args.documentType, tx),
+  );
+  const seriesKey = seriesKeyFromEntry(resolved);
+  await acquireDocumentNumberLock(tx, args.shop, args.documentType, seriesKey);
 
   const floor = await recoverDocumentNumberFloor(
     args.shop,
     args.documentType,
-    args.entry,
+    resolved,
     tx,
   );
+  const reclaimable =
+    args.documentType === "invoice"
+      ? await findReclaimableInvoiceTailSequence(
+          args.shop,
+          resolved,
+          floor.lastAllocatedSequence,
+          tx,
+        )
+      : null;
 
   let sequence: number;
   let documentNumber: string;
   if (args.manualNumber?.trim()) {
     documentNumber = args.manualNumber.trim();
-    const parsed = parseNumberSeriesDigits(documentNumber, args.entry);
-    sequence = parsed?.sequence ?? resolveNumberSeriesNextSequence(args.entry, floor.lastAllocatedSequence);
-    const taken = await tx.$queryRaw<Array<{ documentNumber: string }>>`
-      SELECT "documentNumber"
-      FROM "DocumentNumberReservation"
-      WHERE shop = ${args.shop}
-        AND "documentType" = ${args.documentType}
-        AND "documentNumber" = ${documentNumber}
-      LIMIT 1
-    `;
-    if (taken[0]) {
+    const parsed = parseNumberSeriesDigits(documentNumber, resolved);
+    sequence =
+      parsed?.sequence ??
+      resolveNumberSeriesNextSequence(resolved, floor.lastAllocatedSequence);
+    const allowedTail =
+      reclaimable != null && parsed?.sequence === reclaimable;
+    if (await claimedNumberExists(tx, args.shop, args.documentType, documentNumber)) {
       throw new Error(`Document number ${documentNumber} is already used`);
     }
     if (
       parsed &&
       floor.lastAllocatedSequence != null &&
-      parsed.sequence <= floor.lastAllocatedSequence
+      parsed.sequence <= floor.lastAllocatedSequence &&
+      !allowedTail
     ) {
       throw new Error(`Document number ${documentNumber} is already used`);
     }
@@ -332,11 +528,14 @@ export async function reserveDocumentNumber(
     const next = await peekNextDocumentNumber(
       args.shop,
       args.documentType,
-      args.entry,
+      resolved,
       tx,
     );
     sequence = next.sequence;
     documentNumber = next.documentNumber;
+    if (await claimedNumberExists(tx, args.shop, args.documentType, documentNumber)) {
+      throw new Error(`Document number ${documentNumber} is already used`);
+    }
   }
 
   await tx.$executeRaw`
@@ -366,18 +565,115 @@ export async function markReservationLifecycle(
   documentType: NumberSeriesModuleId,
   documentNumber: string,
   lifecycleStatus: DocumentNumberLifecycleStatus,
+  documentId?: string | null,
 ): Promise<void> {
   try {
+    if (documentId) {
+      await prisma.$executeRaw`
+        UPDATE "DocumentNumberReservation"
+        SET "lifecycleStatus" = ${lifecycleStatus}
+        WHERE shop = ${shop}
+          AND "documentType" = ${documentType}
+          AND "documentId" = ${documentId}
+      `;
+      return;
+    }
     await prisma.$executeRaw`
       UPDATE "DocumentNumberReservation"
       SET "lifecycleStatus" = ${lifecycleStatus}
       WHERE shop = ${shop}
         AND "documentType" = ${documentType}
         AND "documentNumber" = ${documentNumber}
+        AND "lifecycleStatus" NOT IN ('deleted', 'deleted-draft', 'released')
     `;
   } catch (error) {
     if (!isMissingRelationError(error)) throw error;
   }
+}
+
+export async function releaseEligibleInvoiceTail(
+  tx: Tx,
+  args: {
+    shop: string;
+    invoiceId: string;
+    documentNumber: string | null;
+    sequence: number | null;
+    bulk: boolean;
+  },
+): Promise<boolean> {
+  if (args.bulk) return false;
+  if (!args.documentNumber || args.sequence == null) return false;
+
+  const reservation = await tx.$queryRaw<
+    Array<{ id: string; seriesKey: string; sequence: number }>
+  >`
+    SELECT id, "seriesKey", sequence
+    FROM "DocumentNumberReservation"
+    WHERE shop = ${args.shop}
+      AND "documentType" = 'invoice'
+      AND (
+        "documentId" = ${args.invoiceId}
+        OR "documentNumber" = ${args.documentNumber}
+      )
+    ORDER BY "allocatedAt" DESC
+    LIMIT 1
+  `;
+  const seriesKey =
+    reservation[0]?.seriesKey ??
+    seriesKeyFromEntry(
+      (await readStoredSeriesEntry(args.shop, "invoice", tx)) ?? {
+        prefix: "INV-",
+        startingNumber: "0001",
+        suffix: "",
+      },
+    );
+  await acquireDocumentNumberLock(tx, args.shop, "invoice", seriesKey);
+
+  const dbEntry = await readStoredSeriesEntry(args.shop, "invoice", tx);
+  const stored = {
+    prefix: seriesKey.split("\u001f")[0] ?? dbEntry?.prefix ?? "INV-",
+    startingNumber: dbEntry?.startingNumber ?? "0001",
+    suffix: seriesKey.split("\u001f")[1] ?? dbEntry?.suffix ?? "",
+    entryMode: dbEntry?.entryMode,
+    nextSequence: dbEntry?.nextSequence,
+  };
+  const floor = await recoverDocumentNumberFloor(args.shop, "invoice", stored, tx);
+  if (floor.lastAllocatedSequence == null) return false;
+  if (args.sequence !== floor.lastAllocatedSequence) return false;
+  if (
+    isAdvancedSequenceFloor(
+      stored.nextSequence,
+      stored.startingNumber,
+      floor.lastAllocatedSequence,
+    )
+  ) {
+    return false;
+  }
+
+  const higher = await tx.$queryRaw<Array<{ sequence: number }>>`
+    SELECT sequence
+    FROM "DocumentNumberReservation"
+    WHERE shop = ${args.shop}
+      AND "documentType" = 'invoice'
+      AND "seriesKey" = ${seriesKey}
+      AND sequence > ${args.sequence}
+    LIMIT 1
+  `;
+  if (higher[0]) return false;
+
+  await tx.$executeRaw`
+    UPDATE "DocumentNumberReservation"
+    SET "lifecycleStatus" = 'released'
+    WHERE shop = ${args.shop}
+      AND "documentType" = 'invoice'
+      AND "documentNumber" = ${args.documentNumber}
+      AND "lifecycleStatus" = 'deleted'
+      AND (
+        "documentId" = ${args.invoiceId}
+        OR "documentId" IS NULL
+      )
+  `;
+  return true;
 }
 
 export async function assertManualDocumentNumberAvailable(args: {
@@ -396,32 +692,7 @@ export async function assertManualDocumentNumberAvailable(args: {
     return null;
   }
 
-  const reserved = await readRows(
-    () =>
-      prisma.$queryRaw<Array<{ documentNumber: string }>>`
-        SELECT "documentNumber"
-        FROM "DocumentNumberReservation"
-        WHERE shop = ${args.shop}
-          AND "documentType" = ${args.documentType}
-          AND "documentNumber" = ${documentNumber}
-        LIMIT 1
-      `,
-    [],
-  );
-  if (reserved[0]) {
-    return `Document number ${documentNumber} is already used`;
-  }
-
-  const table = DOCUMENT_TABLES[args.documentType];
-  const existing = await prisma.$queryRawUnsafe<Array<{ documentNumber: string }>>(
-    `SELECT ${table.numberColumn} AS "documentNumber"
-     FROM ${table.table}
-     WHERE shop = $1 AND ${table.numberColumn} = $2
-     LIMIT 1`,
-    args.shop,
-    documentNumber,
-  );
-  if (existing[0]) {
+  if (await claimedNumberExists(prisma, args.shop, args.documentType, documentNumber)) {
     return `Document number ${documentNumber} is already used`;
   }
 
@@ -432,11 +703,21 @@ export async function assertManualDocumentNumberAvailable(args: {
       args.documentType,
       args.entry,
     );
+    const reclaimable =
+      args.documentType === "invoice"
+        ? await findReclaimableInvoiceTailSequence(
+            args.shop,
+            args.entry,
+            floor.lastAllocatedSequence,
+            prisma,
+          )
+        : null;
     if (
       floor.lastAllocatedSequence != null &&
-      parsed.sequence <= floor.lastAllocatedSequence
+      parsed.sequence <= floor.lastAllocatedSequence &&
+      parsed.sequence !== reclaimable
     ) {
-      return `Document number ${documentNumber} is already used`;
+      return `Document number ${documentNumber} is a protected historical number`;
     }
   }
   return null;
@@ -447,43 +728,60 @@ export async function validateSeriesSettingsAgainstFloor(args: {
   documentType: NumberSeriesModuleId;
   entry: NumberSeriesEntry;
 }): Promise<string | null> {
+  const stored = await readStoredSeriesEntry(args.shop, args.documentType, prisma);
+  const entry = mergeSeriesEntry(args.entry, stored);
+  const requested =
+    typeof entry.nextSequence === "number"
+      ? Math.floor(entry.nextSequence)
+      : Number.parseInt(entry.startingNumber, 10);
+  if (!Number.isFinite(requested) || requested < 0) {
+    return "Invalid number";
+  }
+
   const floor = await recoverDocumentNumberFloor(
     args.shop,
     args.documentType,
-    args.entry,
+    entry,
   );
-  const requested =
-    typeof args.entry.nextSequence === "number"
-      ? Math.floor(args.entry.nextSequence)
-      : Number.parseInt(args.entry.startingNumber, 10);
-  if (!Number.isFinite(requested)) return null;
   if (floor.lastAllocatedSequence == null) return null;
-  if (
-    typeof args.entry.nextSequence === "number" &&
-    args.entry.nextSequence <= floor.lastAllocatedSequence
-  ) {
-    return rejectMessage(args.entry, args.entry.nextSequence, floor.lastAllocatedSequence);
+
+  const reclaimable =
+    args.documentType === "invoice"
+      ? await findReclaimableInvoiceTailSequence(
+          args.shop,
+          entry,
+          floor.lastAllocatedSequence,
+          prisma,
+        )
+      : null;
+  const defaultNext = defaultNextSequence(
+    entry.startingNumber,
+    floor.lastAllocatedSequence,
+  );
+  const documentNumber = formatAllocatedNumber(entry, requested);
+
+  if (typeof entry.nextSequence === "number") {
+    if (requested === reclaimable) return null;
+    if (await claimedNumberExists(prisma, args.shop, args.documentType, documentNumber)) {
+      return `${documentNumber} is already used`;
+    }
+    if (requested < defaultNext) {
+      if (requested <= floor.lastAllocatedSequence) {
+        return `${documentNumber} is a protected historical number. Enter ${formatAllocatedNumber(entry, reclaimable ?? defaultNext)} or higher.`;
+      }
+      return `${documentNumber} is below the allowed sequence floor. Enter ${formatAllocatedNumber(entry, reclaimable ?? defaultNext)} or higher.`;
+    }
   }
-  const startAt = Number.parseInt(args.entry.startingNumber, 10);
+
+  const startAt = Number.parseInt(entry.startingNumber, 10);
   if (
     Number.isFinite(startAt) &&
     startAt <= floor.lastAllocatedSequence &&
-    typeof args.entry.nextSequence !== "number"
+    typeof entry.nextSequence !== "number"
   ) {
-    // Starting number may stay at the original series origin.
     return null;
   }
   return null;
-}
-
-function rejectMessage(
-  entry: NumberSeriesEntry,
-  requested: number,
-  lastAllocated: number,
-) {
-  const used = formatNumberSeriesValue(entry, requested);
-  const min = formatNumberSeriesValue(entry, lastAllocated + 1);
-  return `${used} is already used. Enter ${min} or higher.`;
 }
 
 export async function recordExistingDocumentNumber(
@@ -500,25 +798,39 @@ export async function recordExistingDocumentNumber(
   },
 ): Promise<void> {
   const seriesKey = seriesKeyFromEntry(args.entry);
-  await tx.$executeRaw`
-    INSERT INTO "DocumentNumberReservation" (
-      id, shop, "documentType", "seriesKey", sequence, "documentNumber",
-      "documentId", "orderGid", "lifecycleStatus", "allocatedAt"
-    )
-    VALUES (
-      ${randomUUID()},
-      ${args.shop},
-      ${args.documentType},
-      ${seriesKey},
-      ${args.sequence},
-      ${args.documentNumber},
-      ${args.documentId ?? null},
-      ${args.orderGid ?? null},
-      ${args.lifecycleStatus ?? "issued"},
-      CURRENT_TIMESTAMP
-    )
-    ON CONFLICT ("shop", "documentType", "documentNumber") DO NOTHING
-  `;
+  const claimed = await readRows(
+    () =>
+      tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id
+        FROM "DocumentNumberReservation"
+        WHERE shop = ${args.shop}
+          AND "documentType" = ${args.documentType}
+          AND "documentNumber" = ${args.documentNumber}
+          AND "lifecycleStatus" NOT IN ('deleted', 'deleted-draft', 'released')
+        LIMIT 1
+      `,
+    [],
+  );
+  if (!claimed[0]) {
+    await tx.$executeRaw`
+      INSERT INTO "DocumentNumberReservation" (
+        id, shop, "documentType", "seriesKey", sequence, "documentNumber",
+        "documentId", "orderGid", "lifecycleStatus", "allocatedAt"
+      )
+      VALUES (
+        ${randomUUID()},
+        ${args.shop},
+        ${args.documentType},
+        ${seriesKey},
+        ${args.sequence},
+        ${args.documentNumber},
+        ${args.documentId ?? null},
+        ${args.orderGid ?? null},
+        ${args.lifecycleStatus ?? "issued"},
+        CURRENT_TIMESTAMP
+      )
+    `;
+  }
   await persistHighWater(tx, args.shop, args.documentType, seriesKey, args.sequence);
 }
 

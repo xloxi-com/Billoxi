@@ -15,7 +15,28 @@ export type DocumentNumberLifecycleStatus =
   | "voided"
   | "archived"
   | "deleted-draft"
-  | "deleted";
+  | "deleted"
+  | "released";
+
+export const CLAIMED_DOCUMENT_NUMBER_STATUSES: DocumentNumberLifecycleStatus[] = [
+  "reserved",
+  "issued",
+  "voided",
+  "archived",
+];
+
+export function isClaimedDocumentNumberStatus(
+  status: string | null | undefined,
+): boolean {
+  const value = (status || "issued").trim();
+  return (
+    value === "reserved" ||
+    value === "issued" ||
+    value === "voided" ||
+    value === "archived" ||
+    value === "credited"
+  );
+}
 
 export function seriesKeyFromEntry(entry: Pick<NumberSeriesEntry, "prefix" | "suffix">): string {
   return `${entry.prefix ?? ""}\u001f${entry.suffix ?? ""}`;
@@ -40,6 +61,27 @@ export function maxProtectedSequence(
     last = last == null ? value : Math.max(last, value);
   }
   return last;
+}
+
+export function defaultNextSequence(
+  startingNumber: string,
+  lastAllocatedSequence: number | null,
+): number {
+  const startAt = Number.parseInt(startingNumber, 10);
+  const start = Number.isFinite(startAt) && startAt >= 0 ? startAt : 1;
+  if (lastAllocatedSequence == null) return start;
+  return Math.max(start, lastAllocatedSequence + 1);
+}
+
+export function isAdvancedSequenceFloor(
+  nextSequence: number | null | undefined,
+  startingNumber: string,
+  lastAllocatedSequence: number | null,
+): boolean {
+  if (typeof nextSequence !== "number" || !Number.isFinite(nextSequence)) {
+    return false;
+  }
+  return Math.floor(nextSequence) > defaultNextSequence(startingNumber, lastAllocatedSequence);
 }
 
 export function rejectSequenceBelowFloor(args: {

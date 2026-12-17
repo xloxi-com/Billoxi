@@ -19,32 +19,35 @@ const invoiceSeries = {
 };
 
 describe("invoice lifecycle and continuous numbering fixtures", () => {
-  it("CASE A-D keep the next number after remove or void", () => {
+  it("CASE B-E keep historical protection after middle delete, void, or bulk delete", () => {
     const last = resolveProtectedInvoiceLastSequence({
-      highWater: 4,
-      invoiceRecords: 4,
-      eventLogs: 4,
-      seriesNextSequence: 5,
+      highWater: 6,
+      invoiceRecords: 5,
+      eventLogs: 6,
+      seriesNextSequence: 7,
     });
-    assert.equal(nextSafeInvoiceSequence(last, "000001", 5), 5);
+    assert.equal(nextSafeInvoiceSequence(last, "000001", 7), 7);
   });
 
   it("CASE E replacement uses the next unused number", () => {
     const last = resolveProtectedInvoiceLastSequence({
-      highWater: 4,
-      invoiceRecords: 4,
-      eventLogs: 3,
-      seriesNextSequence: 5,
+      highWater: 6,
+      invoiceRecords: 5,
+      eventLogs: 6,
+      seriesNextSequence: 7,
     });
-    assert.equal(nextSafeInvoiceSequence(last, "000001", 5), 5);
-    assert.equal(nextSafeInvoiceSequence(5, "000001", 6), 6);
+    assert.equal(nextSafeInvoiceSequence(last, "000001", 7), 7);
+    assert.equal(nextSafeInvoiceSequence(6, "000001", 7), 7);
   });
 
-  it("CASE F delete keeps the original reservation and the protected next number", () => {
-    assert.equal(formatNumberSeriesValue(invoiceSeries, 4), "INV-000004");
-    assert.equal(nextSafeInvoiceSequence(5, "000001", 6), 6);
+  it("CASE F delete keeps reservation history and only the eligible tail can be released", () => {
+    assert.equal(formatNumberSeriesValue(invoiceSeries, 6), "INV-000006");
+    assert.equal(nextSafeInvoiceSequence(6, "000001", 7), 7);
     const lifecycle = readFileSync("app/invoice-lifecycle.server.ts", "utf8");
+    const engine = readFileSync("app/transaction-number.server.ts", "utf8");
     assert.match(lifecycle, /"lifecycleStatus" = 'deleted'/);
+    assert.match(lifecycle, /releaseEligibleInvoiceTail/);
+    assert.match(engine, /lifecycleStatus" = 'released'/);
     assert.doesNotMatch(lifecycle, /DELETE FROM "DocumentNumberReservation"/);
   });
 
@@ -72,9 +75,9 @@ describe("invoice lifecycle and continuous numbering fixtures", () => {
       seriesKeyFromEntry({ prefix: "BILL-", suffix: "" }),
     );
     const settings = readFileSync("app/routes/app.settings.tsx", "utf8");
-    assert.match(settings, /Last allocated/);
-    assert.match(settings, /Next number/);
-    assert.match(settings, /Padding/);
+    assert.match(settings, /set.colLastAllocated/);
+    assert.match(settings, /set.colNextNumber/);
+    assert.match(settings, /set.colPadding/);
     assert.match(settings, /validateSeriesSettingsAgainstFloor/);
     const draftReset = readFileSync("app/draft-order-number-sync.server.ts", "utf8");
     const returnReset = readFileSync("app/return-order-number-sync.server.ts", "utf8");

@@ -161,7 +161,8 @@ model DocumentNumberHighWater {
   @@index([shop, documentType])
 }
 
-/// Permanent allocation history. Numbers are never reused after commit.
+/// Permanent allocation history. Claimed numbers stay unique; deleted or
+/// released history rows may repeat a display number after eligible tail reuse.
 model DocumentNumberReservation {
   id              String   @id @default(cuid())
   shop            String
@@ -174,8 +175,8 @@ model DocumentNumberReservation {
   lifecycleStatus String
   allocatedAt     DateTime @default(now())
 
-  @@unique([shop, documentType, documentNumber])
-  @@unique([shop, documentType, seriesKey, sequence])
+  @@index([shop, documentType, documentNumber])
+  @@index([shop, documentType, seriesKey, sequence])
   @@index([shop, documentType])
   @@index([documentId])
 }

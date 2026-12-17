@@ -1008,7 +1008,7 @@ export async function saveInvoiceNumberEntryMode(
   return saveNumberSeriesEntryMode(shop, "invoice", entryMode);
 }
 
-/** Never lower the high-water mark — deleted documents must not reuse numbers. */
+/** Never lower a configured next-number floor. Eligible invoice tail reuse is handled by the numbering engine. */
 export async function raiseNumberSeriesNextSequence(
   shop: string,
   moduleId: NumberSeriesModuleId,

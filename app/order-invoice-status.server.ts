@@ -457,6 +457,16 @@ export async function markOrderInvoiced(shop: string, orderGid: string) {
 
   const issued = await withBoundedDatabaseRetry(() =>
     prisma.$transaction(async (tx) => {
+      const { acquireDocumentNumberLock } = await import(
+        "./transaction-number.server"
+      );
+      const { seriesKeyFromEntry } = await import("./transaction-number");
+      await acquireDocumentNumberLock(
+        tx,
+        shop,
+        "invoice",
+        seriesKeyFromEntry(series),
+      );
       const lockRows = await tx.$queryRaw<Array<{ locked: boolean }>>`
         SELECT pg_try_advisory_xact_lock(hashtext(${`billoxi-invoice:${shop}:${orderGid}`})) AS locked
       `;
@@ -581,6 +591,16 @@ export async function markOrderInvoicedWithSnapshot(
   for (let attempt = 0; attempt < 12; attempt += 1) {
     try {
       const issued = await withBoundedDatabaseRetry(() => prisma.$transaction(async (tx) => {
+        const { acquireDocumentNumberLock } = await import(
+          "./transaction-number.server"
+        );
+        const { seriesKeyFromEntry } = await import("./transaction-number");
+        await acquireDocumentNumberLock(
+          tx,
+          shop,
+          "invoice",
+          seriesKeyFromEntry(series),
+        );
         const lockRows = await tx.$queryRaw<Array<{ locked: boolean }>>`
           SELECT pg_try_advisory_xact_lock(hashtext(${`billoxi-invoice:${shop}:${orderGid}`})) AS locked
         `;
@@ -636,7 +656,7 @@ export async function markOrderInvoicedWithSnapshot(
             WHERE shop = ${shop}
               AND "documentType" = 'invoice'
               AND "orderGid" = ${orderGid}
-              AND "lifecycleStatus" = 'deleted'
+              AND "lifecycleStatus" IN ('deleted', 'released')
             LIMIT 1
           `;
           if (deletedHistory[0]) {
@@ -832,6 +852,18 @@ export async function voidOrdersInvoice(shop: string, orderGids: string[]) {
       AND "voidedAt" IS NULL
       AND COALESCE("lifecycleStatus", 'issued') = 'issued'
   `;
+  try {
+    await prisma.$executeRaw`
+      UPDATE "DocumentNumberReservation"
+      SET "lifecycleStatus" = 'voided'
+      WHERE shop = ${shop}
+        AND "documentType" = 'invoice'
+        AND "documentId" IN (${Prisma.join(invoiceIds)})
+        AND "lifecycleStatus" NOT IN ('deleted', 'deleted-draft', 'released')
+    `;
+  } catch {
+    // Reservation history is additive; void still keeps the number occupied.
+  }
   return invoiceIds.length;
 }
 

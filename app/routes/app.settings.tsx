@@ -93,7 +93,12 @@ import { getLastDraftAllocatedSequence } from "../order-invoice-draft-status.ser
 import { getLastReturnAllocatedSequence } from "../order-return-status.server";
 import { getLastCreditNoteAllocatedSequence } from "../order-credit-note-status.server";
 import { getLastPackingSlipAllocatedSequence } from "../order-packing-slip-status.server";
-import { validateSeriesSettingsAgainstFloor } from "../transaction-number.server";
+import {
+  getReclaimableInvoiceTailSequence,
+  peekNextDocumentNumber,
+  validateSeriesSettingsAgainstFloor,
+} from "../transaction-number.server";
+import { DOCUMENT_NUMBER_TYPES } from "../transaction-number";
 import {
   GMAIL_SMTP_PRESET,
   WEBMAIL_SMTP_PRESET,
@@ -183,6 +188,7 @@ function getNumberSeriesAlreadyUsedError(
   current: NumberSeriesMap,
   saved: NumberSeriesMap,
   lastByModule: Record<NumberSeriesModuleId, number | null>,
+  reclaimableInvoiceSequence: number | null,
 ): string | null {
   const modules: NumberSeriesModuleId[] = [
     "sales-order",
@@ -218,12 +224,24 @@ function getNumberSeriesAlreadyUsedError(
       Number.isFinite(entry.nextSequence) &&
       entry.nextSequence <= last
     ) {
+      if (
+        moduleId === "invoice" &&
+        reclaimableInvoiceSequence != null &&
+        Math.floor(entry.nextSequence) === reclaimableInvoiceSequence
+      ) {
+        continue;
+      }
       const used = formatNumberSeriesValue(
         entry,
         Math.floor(entry.nextSequence),
       );
-      const min = formatNumberSeriesValue(entry, last + 1);
-      return `${used} is already used. Enter ${min} or higher.`;
+      const min = formatNumberSeriesValue(
+        entry,
+        reclaimableInvoiceSequence != null && moduleId === "invoice"
+          ? reclaimableInvoiceSequence
+          : last + 1,
+      );
+      return `${used} is a protected historical number. Enter ${min} or higher.`;
     }
   }
   return null;
@@ -517,6 +535,16 @@ export async function loader({ request }: LoaderFunctionArgs) {
     "credit-note": lastCreditNoteSequence,
     "packing-slip": lastPackingSlipSequence,
   };
+  const nextPreviewByModule = {} as Record<NumberSeriesModuleId, string>;
+  for (const moduleId of DOCUMENT_NUMBER_TYPES) {
+    nextPreviewByModule[moduleId] = (
+      await peekNextDocumentNumber(session.shop, moduleId, numberSeries[moduleId])
+    ).documentNumber;
+  }
+  const reclaimableInvoiceSequence = await getReclaimableInvoiceTailSequence(
+    session.shop,
+    numberSeries.invoice,
+  );
   return {
     storeDetails,
     smtpSettings: redactSmtpPassword(smtpSettings),
@@ -524,6 +552,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
     numberSeries,
     lastAllocatedSequence,
     lastAllocatedByModule,
+    nextPreviewByModule,
+    reclaimableInvoiceSequence,
     invoiceDigitWidth,
     hasSmtpPassword: Boolean(smtpSettings.password),
     creditNoteSettings,
@@ -868,62 +898,42 @@ export async function action({ request }: ActionFunctionArgs) {
         { status: 400 },
       );
     }
-    const invoiceNext = invoiceEntry.nextSequence;
-    if (
-      typeof invoiceNext === "number" &&
-      Number.isFinite(invoiceNext) &&
-      invoiceLast != null &&
-      invoiceNext <= invoiceLast
-    ) {
-      const used = formatNumberSeriesValue(invoiceEntry, Math.floor(invoiceNext));
-      const min = formatNumberSeriesValue(invoiceEntry, invoiceLast + 1);
-      return Response.json(
-        {
-          saved: false,
-          error: `${used} is already used. Enter ${min} or higher.`,
-        },
-        { status: 400 },
+    const prisma = (await import("../db.server")).default;
+    const saveResult = await prisma.$transaction(async (tx) => {
+      const { acquireDocumentNumberLock } = await import(
+        "../transaction-number.server"
       );
-    }
-
-    for (const module of NUMBER_SERIES_MODULES) {
-      if (module.id === "invoice" || module.id === "sales-order") continue;
-      const floorError = await validateSeriesSettingsAgainstFloor({
-        shop: session.shop,
-        documentType: module.id,
-        entry: numberSeries[module.id],
-      });
-      if (floorError) {
-        return Response.json(
-          { saved: false, error: floorError },
-          { status: 400 },
+      const { seriesKeyFromEntry } = await import("../transaction-number");
+      for (const module of NUMBER_SERIES_MODULES) {
+        await acquireDocumentNumberLock(
+          tx,
+          session.shop,
+          module.id,
+          seriesKeyFromEntry(numberSeries[module.id]),
         );
       }
-    }
-    const salesOrderFloorError = await validateSeriesSettingsAgainstFloor({
-      shop: session.shop,
-      documentType: "sales-order",
-      entry: numberSeries["sales-order"],
-    });
-    if (salesOrderFloorError) {
-      return Response.json(
-        { saved: false, error: salesOrderFloorError },
-        { status: 400 },
+      for (const module of NUMBER_SERIES_MODULES) {
+        const floorError = await validateSeriesSettingsAgainstFloor({
+          shop: session.shop,
+          documentType: module.id,
+          entry: numberSeries[module.id],
+        });
+        if (floorError) return { error: floorError };
+      }
+      const savedSeries = await saveNumberSeriesForShop(
+        session.shop,
+        numberSeries,
       );
-    }
-    const invoiceFloorError = await validateSeriesSettingsAgainstFloor({
-      shop: session.shop,
-      documentType: "invoice",
-      entry: numberSeries.invoice,
+      return { error: null as string | null, saved: savedSeries };
     });
-    if (invoiceFloorError) {
+    if (saveResult.error || !saveResult.saved) {
       return Response.json(
-        { saved: false, error: invoiceFloorError },
-        { status: 400 },
+        { saved: false, error: saveResult.error || "Concurrent numbering changes. Reload and try again." },
+        { status: 409 },
       );
     }
 
-    const saved = await saveNumberSeriesForShop(session.shop, numberSeries);
+    const saved = saveResult.saved;
     await syncNumberCounter(
       session.shop,
       selectedTemplateId,
@@ -960,6 +970,24 @@ export async function action({ request }: ActionFunctionArgs) {
         "credit-note": lastCreditNoteSequence,
         "packing-slip": lastPackingSlipSequence,
       } satisfies Record<NumberSeriesModuleId, number | null>,
+      nextPreviewByModule: Object.fromEntries(
+        await Promise.all(
+          DOCUMENT_NUMBER_TYPES.map(async (moduleId) => [
+            moduleId,
+            (
+              await peekNextDocumentNumber(
+                session.shop,
+                moduleId,
+                saved[moduleId],
+              )
+            ).documentNumber,
+          ]),
+        ),
+      ) as Record<NumberSeriesModuleId, string>,
+      reclaimableInvoiceSequence: await getReclaimableInvoiceTailSequence(
+        session.shop,
+        saved.invoice,
+      ),
       invoiceDigitWidth,
     };
   }
@@ -1101,6 +1129,12 @@ export default function SettingsPage() {
   const [lastAllocatedByModule, setLastAllocatedByModule] = useState<
     Record<NumberSeriesModuleId, number | null>
   >(data.lastAllocatedByModule);
+  const [nextPreviewByModule, setNextPreviewByModule] = useState<
+    Record<NumberSeriesModuleId, string>
+  >(data.nextPreviewByModule);
+  const [reclaimableInvoiceSequence, setReclaimableInvoiceSequence] = useState<
+    number | null
+  >(data.reclaimableInvoiceSequence);
   const [invoiceDigitWidth, setInvoiceDigitWidth] = useState(
     data.invoiceDigitWidth,
   );
@@ -1271,11 +1305,15 @@ export default function SettingsPage() {
     setSavedNumberSeries(data.numberSeries);
     setLastAllocatedSequence(data.lastAllocatedSequence);
     setLastAllocatedByModule(data.lastAllocatedByModule);
+    setNextPreviewByModule(data.nextPreviewByModule);
+    setReclaimableInvoiceSequence(data.reclaimableInvoiceSequence);
     setInvoiceDigitWidth(data.invoiceDigitWidth);
     setIsNumberSeriesDirty(false);
     setIsEditingSeries(false);
   }, [
     data.numberSeries,
+    data.nextPreviewByModule,
+    data.reclaimableInvoiceSequence,
     data.lastAllocatedSequence,
     data.lastAllocatedByModule,
     data.invoiceDigitWidth,
@@ -1371,6 +1409,24 @@ export default function SettingsPage() {
         typeof fetcher.data.invoiceDigitWidth === "number"
       ) {
         setInvoiceDigitWidth(fetcher.data.invoiceDigitWidth);
+      }
+      if (
+        "nextPreviewByModule" in fetcher.data &&
+        fetcher.data.nextPreviewByModule
+      ) {
+        setNextPreviewByModule(
+          fetcher.data.nextPreviewByModule as Record<
+            NumberSeriesModuleId,
+            string
+          >,
+        );
+      }
+      if (
+        "reclaimableInvoiceSequence" in fetcher.data &&
+        (typeof fetcher.data.reclaimableInvoiceSequence === "number" ||
+          fetcher.data.reclaimableInvoiceSequence === null)
+      ) {
+        setReclaimableInvoiceSequence(fetcher.data.reclaimableInvoiceSequence);
       }
     }
 
@@ -1556,13 +1612,17 @@ export default function SettingsPage() {
     setPreviewDrafts((current) => ({ ...current, [moduleId]: raw }));
     setIsNumberSeriesDirty(true);
     const entry = numberSeries[moduleId];
+    const digits = raw.replace(/\D/g, "");
     const parsed =
       parseNumberSeriesDigits(raw.trim(), entry) ||
       parseNumberSeriesDigits(
         `${entry.prefix}${raw.trim()}${entry.suffix ?? ""}`,
         entry,
-      );
-    if (!parsed) return;
+      ) ||
+      (digits
+        ? { sequence: Number.parseInt(digits, 10), digitWidth: digits.length }
+        : null);
+    if (!parsed || !Number.isFinite(parsed.sequence)) return;
 
     // Keep the merchant's typed sequence even if already used — Save rejects it.
     const nextSequence = parsed.sequence;
@@ -1703,6 +1763,7 @@ export default function SettingsPage() {
         numberSeries,
         savedNumberSeries,
         lastAllocatedByModule,
+        reclaimableInvoiceSequence,
       );
       if (conflictError) {
         if (typeof shopify !== "undefined" && shopify.toast) {
@@ -1832,13 +1893,50 @@ export default function SettingsPage() {
     ) {
       return formatNumberSeriesValue(padded, padded.nextSequence);
     }
-    return formatNumberSeriesNextPreview(padded, last);
+    return (
+      nextPreviewByModule[moduleId] ||
+      formatNumberSeriesNextPreview(padded, last)
+    );
+  };
+
+  const nextNumberDigits = (moduleId: NumberSeriesModuleId) => {
+    const preview = previewForModule(moduleId);
+    const parsed = parseNumberSeriesDigits(preview, numberSeries[moduleId]);
+    if (parsed) {
+      return String(parsed.sequence).padStart(
+        Math.max(
+          parsed.digitWidth,
+          numberSeries[moduleId].startingNumber.length,
+        ),
+        "0",
+      );
+    }
+    return numberSeries[moduleId].startingNumber;
+  };
+
+  const livePreviewLines = (moduleId: NumberSeriesModuleId) => {
+    const entry = numberSeries[moduleId];
+    const padded =
+      moduleId === "invoice"
+        ? {
+            ...entry,
+            startingNumber: widenStartingNumberPad(
+              entry.startingNumber,
+              Math.max(invoiceDigitWidth, entry.startingNumber.length),
+            ),
+          }
+        : entry;
+    const parsed = parseNumberSeriesDigits(previewForModule(moduleId), padded);
+    const start = parsed?.sequence ?? 1;
+    return [0, 1, 2].map((offset) =>
+      formatNumberSeriesValue(padded, start + offset),
+    );
   };
 
   const beginEditingSeries = () => {
     const drafts: Partial<Record<NumberSeriesModuleId, string>> = {};
     for (const module of NUMBER_SERIES_MODULES) {
-      drafts[module.id] = previewForModule(module.id);
+      drafts[module.id] = nextNumberDigits(module.id);
     }
     setPreviewDrafts(drafts);
     setIsEditingSeries(true);
@@ -2734,9 +2832,9 @@ export default function SettingsPage() {
                               settingsT(language, "set.colModule"),
                               settingsT(language, "set.colPrefix"),
                               settingsT(language, "set.colStarting"),
-                              "Last allocated",
-                              "Next number",
-                              "Padding",
+                              settingsT(language, "set.colLastAllocated"),
+                              settingsT(language, "set.colNextNumber"),
+                              settingsT(language, "set.colPadding"),
                               settingsT(language, "set.colPreview"),
                             ]}
                             rows={NUMBER_SERIES_MODULES.map((module) => {
@@ -2781,32 +2879,63 @@ export default function SettingsPage() {
                                       entry,
                                       lastAllocatedByModule[module.id]!,
                                     ),
-                                previewForModule(module.id),
-                                String(entry.startingNumber.replace(/\D/g, "").length || 1),
                                 isEditingSeries ? (
                                   <TextField
-                                    key={`preview-${module.id}`}
-                                    label={settingsT(language, "set.previewNext")}
+                                    key={`next-${module.id}`}
+                                    label={settingsT(language, "set.colNextNumber")}
                                     labelHidden
                                     value={
                                       previewDrafts[module.id] ??
-                                      previewForModule(module.id)
+                                      nextNumberDigits(module.id)
                                     }
                                     onChange={(value) =>
                                       applyPreviewDraft(module.id, value)
                                     }
                                     onBlur={() => commitPreviewDraft(module.id)}
                                     autoComplete="off"
+                                    error={(() => {
+                                      const last =
+                                        lastAllocatedByModule[module.id];
+                                      const parsed = Number.parseInt(
+                                        (
+                                          previewDrafts[module.id] ??
+                                          nextNumberDigits(module.id)
+                                        ).replace(/\D/g, ""),
+                                        10,
+                                      );
+                                      if (!Number.isFinite(parsed)) {
+                                        return settingsT(
+                                          language,
+                                          "set.invalidNumber",
+                                        );
+                                      }
+                                      if (
+                                        last != null &&
+                                        parsed <= last &&
+                                        !(
+                                          module.id === "invoice" &&
+                                          reclaimableInvoiceSequence === parsed
+                                        )
+                                      ) {
+                                        return settingsT(
+                                          language,
+                                          "set.protectedNumber",
+                                        );
+                                      }
+                                      return undefined;
+                                    })()}
                                   />
                                 ) : (
-                                  <Text
-                                    as="span"
-                                    fontWeight="semibold"
-                                    key={`preview-text-${module.id}`}
-                                  >
-                                    {previewForModule(module.id)}
-                                  </Text>
+                                  nextNumberDigits(module.id)
                                 ),
+                                String(entry.startingNumber.replace(/\D/g, "").length || 1),
+                                <BlockStack gap="050" key={`preview-text-${module.id}`}>
+                                  {livePreviewLines(module.id).map((line) => (
+                                    <Text as="span" fontWeight="semibold" key={line}>
+                                      {line}
+                                    </Text>
+                                  ))}
+                                </BlockStack>,
                               ];
                             })}
                           />
@@ -2821,6 +2950,12 @@ export default function SettingsPage() {
 
                           <Banner tone="info">
                             <p>{settingsT(language, "set.numbersInfo")}</p>
+                            <p>
+                              {settingsT(language, "set.autoGeneration")}:{" "}
+                              {invoiceSettings.autoOnPaid
+                                ? settingsT(language, "set.autoGenerationOn")
+                                : settingsT(language, "set.autoGenerationOff")}
+                            </p>
                           </Banner>
                         </BlockStack>
                       ) : activeSection === "smtp" ? (

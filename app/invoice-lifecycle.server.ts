@@ -3,6 +3,12 @@ import {
   RetryableDatabaseError,
   withBoundedDatabaseRetry,
 } from "./db-retry.server";
+import { loadNumberSeriesEntryForShop } from "./shop-settings.server";
+import { seriesKeyFromEntry } from "./transaction-number";
+import {
+  acquireDocumentNumberLock,
+  releaseEligibleInvoiceTail,
+} from "./transaction-number.server";
 
 export type InvoiceLifecycleRow = {
   id: string;
@@ -302,7 +308,7 @@ export async function orderHasDeletedInvoiceHistory(
       WHERE shop = ${shop}
         AND "documentType" = 'invoice'
         AND "orderGid" = ${orderGid}
-        AND "lifecycleStatus" = 'deleted'
+        AND "lifecycleStatus" IN ('deleted', 'released')
       LIMIT 1
     `;
     return Boolean(rows[0]);
@@ -314,9 +320,29 @@ export async function orderHasDeletedInvoiceHistory(
 async function deleteInvoiceRecord(
   shop: string,
   invoice: InvoiceLifecycleRow,
+  options?: { bulk?: boolean },
 ): Promise<void> {
   await withBoundedDatabaseRetry(() =>
     prisma.$transaction(async (tx) => {
+      const series = await loadNumberSeriesEntryForShop(shop, "invoice");
+      const reservation = await tx.$queryRaw<
+        Array<{ seriesKey: string | null }>
+      >`
+        SELECT "seriesKey"
+        FROM "DocumentNumberReservation"
+        WHERE shop = ${shop}
+          AND "documentType" = 'invoice'
+          AND (
+            "documentId" = ${invoice.id}
+            OR "documentNumber" = ${invoice.documentNumber}
+          )
+        ORDER BY "allocatedAt" DESC
+        LIMIT 1
+      `;
+      const seriesKey =
+        reservation[0]?.seriesKey || seriesKeyFromEntry(series);
+      await acquireDocumentNumberLock(tx, shop, "invoice", seriesKey);
+
       const lockRows = await tx.$queryRaw<Array<{ locked: boolean }>>`
         SELECT pg_try_advisory_xact_lock(hashtext(${`billoxi-invoice:${shop}:${invoice.orderGid}`})) AS locked
       `;
@@ -324,8 +350,14 @@ async function deleteInvoiceRecord(
         throw new RetryableDatabaseError("advisory lock busy");
       }
 
-      const current = await tx.$queryRaw<Array<{ id: string }>>`
-        SELECT id
+      const current = await tx.$queryRaw<
+        Array<{
+          id: string;
+          documentNumber: string | null;
+          sequence: number | null;
+        }>
+      >`
+        SELECT id, "documentNumber", sequence
         FROM "OrderInvoiceStatus"
         WHERE shop = ${shop}
           AND id = ${invoice.id}
@@ -360,14 +392,28 @@ async function deleteInvoiceRecord(
           AND id = ${invoice.id}
       `;
 
-      if (invoice.documentNumber) {
+      if (current[0].documentNumber) {
         await tx.$executeRaw`
           UPDATE "DocumentNumberReservation"
           SET "lifecycleStatus" = 'deleted'
           WHERE shop = ${shop}
             AND "documentType" = 'invoice'
-            AND "documentNumber" = ${invoice.documentNumber}
+            AND (
+              "documentId" = ${invoice.id}
+              OR (
+                "documentId" IS NULL
+                AND "documentNumber" = ${current[0].documentNumber}
+              )
+            )
+            AND "lifecycleStatus" NOT IN ('deleted', 'deleted-draft', 'released')
         `;
+        await releaseEligibleInvoiceTail(tx, {
+          shop,
+          invoiceId: invoice.id,
+          documentNumber: current[0].documentNumber,
+          sequence: current[0].sequence,
+          bulk: options?.bulk === true,
+        });
       }
     }),
   );
@@ -376,9 +422,10 @@ async function deleteInvoiceRecord(
 export async function deleteInvoicesByIds(
   shop: string,
   invoiceIds: string[],
-  options?: { confirmTestInvoice?: boolean },
+  options?: { confirmTestInvoice?: boolean; bulk?: boolean },
 ): Promise<InvoiceActionResult[]> {
   const results: InvoiceActionResult[] = [];
+  const bulk = options?.bulk === true || invoiceIds.length > 1;
   for (const invoiceId of invoiceIds) {
     const invoice = await loadInvoiceById(shop, invoiceId);
     if (!invoice) {
@@ -405,7 +452,7 @@ export async function deleteInvoicesByIds(
       continue;
     }
     try {
-      await deleteInvoiceRecord(shop, invoice);
+      await deleteInvoiceRecord(shop, invoice, { bulk });
       results.push({
         orderGid: invoice.orderGid,
         invoiceId: invoice.id,
@@ -450,7 +497,10 @@ export async function deleteInvoicesForOrders(
     }
     invoiceIds.push(current.id);
   }
-  const deleted = await deleteInvoicesByIds(shop, invoiceIds, options);
+  const deleted = await deleteInvoicesByIds(shop, invoiceIds, {
+    ...options,
+    bulk: orderGids.length > 1 || invoiceIds.length > 1,
+  });
   return [...missing, ...deleted];
 }
 

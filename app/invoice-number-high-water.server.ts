@@ -62,7 +62,8 @@ export async function recoverInvoiceNumberHistory(
   shop: string,
   entry: NumberSeriesEntry,
 ): Promise<InvoiceNumberHistoryRecovery> {
-  const highWater = await readHighWater(shop);
+  const highWater =
+    (entry.prefix ?? "") === "INV-" ? await readHighWater(shop) : null;
 
   const invoiceRows = await prisma.$queryRaw<
     Array<{ sequence: number | null; documentNumber: string | null }>
@@ -73,9 +74,16 @@ export async function recoverInvoiceNumberHistory(
   `;
   let invoiceRecords: number | null = null;
   const invoiceNumbers: string[] = [];
+  const prefix = entry.prefix ?? "";
+  const suffix = entry.suffix ?? "";
   for (const row of invoiceRows) {
+    const documentNumber = row.documentNumber?.trim() || "";
+    if (documentNumber) {
+      if (prefix && !documentNumber.startsWith(prefix)) continue;
+      if (suffix && !documentNumber.endsWith(suffix)) continue;
+      invoiceNumbers.push(documentNumber);
+    }
     invoiceRecords = maxSequence(invoiceRecords, row.sequence);
-    if (row.documentNumber) invoiceNumbers.push(row.documentNumber);
   }
   const parsedInvoiceNumbers = highestParsedInvoiceSequence(
     invoiceNumbers,
@@ -97,7 +105,16 @@ export async function recoverInvoiceNumberHistory(
     `;
     eventNumbers = eventRows
       .map((row) => row.documentNumber?.trim() || "")
-      .filter(Boolean);
+      .filter((documentNumber) => {
+        if (!documentNumber) return false;
+        if ((entry.prefix ?? "") && !documentNumber.startsWith(entry.prefix ?? "")) {
+          return false;
+        }
+        if ((entry.suffix ?? "") && !documentNumber.endsWith(entry.suffix ?? "")) {
+          return false;
+        }
+        return true;
+      });
     eventLogs = highestParsedInvoiceSequence(eventNumbers, entry).last;
   } catch {
     eventLogs = null;
@@ -107,14 +124,11 @@ export async function recoverInvoiceNumberHistory(
     typeof entry.nextSequence === "number" && Number.isFinite(entry.nextSequence)
       ? Math.floor(entry.nextSequence)
       : null;
-  const seriesLast =
-    seriesNext != null && seriesNext > 0 ? seriesNext - 1 : null;
 
   const lastAllocatedSequence = [
     highWater,
     invoiceRecords,
     eventLogs,
-    seriesLast,
   ].reduce<number | null>((current, candidate) => maxSequence(current, candidate), null);
 
   const parsedEvents = highestParsedInvoiceSequence(eventNumbers, entry);
