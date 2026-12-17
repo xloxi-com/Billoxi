@@ -1,3 +1,5 @@
+import type { Prisma } from "@prisma/client";
+
 import prisma from "./db.server";
 import {
   RetryableDatabaseError,
@@ -476,13 +478,38 @@ export async function orderHasDeletedInvoiceHistory(
   }
 }
 
+const MERCHANT_SAFE_DELETE_ERRORS = [
+  ISSUED_INVOICE_DELETE_BLOCKED,
+  CREDIT_NOTE_BLOCKS_INVOICE_DELETE,
+  TEST_INVOICE_CONFIRMATION_REQUIRED,
+  TEST_INVOICE_NOT_VERIFIED,
+  "Invoice not found.",
+  "Invoice already deleted.",
+  "Invoice could not be deleted.",
+  "Invoice could not be deleted. Try again.",
+];
+
+export function merchantSafeInvoiceDeleteError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error || "");
+  if (
+    MERCHANT_SAFE_DELETE_ERRORS.some((safe) => message === safe) ||
+    /^Bulk deletion cancelled because /.test(message)
+  ) {
+    return message;
+  }
+  if (/advisory lock busy/i.test(message)) {
+    return "Invoice could not be deleted. Try again.";
+  }
+  return "Invoice could not be deleted.";
+}
+
 async function deleteInvoiceRecord(
   shop: string,
   invoice: InvoiceLifecycleRow,
   options?: { bulk?: boolean; confirmTestInvoice?: boolean },
+  txClient?: Prisma.TransactionClient,
 ): Promise<void> {
-  await withBoundedDatabaseRetry(() =>
-    prisma.$transaction(async (tx) => {
+  const run = async (tx: Prisma.TransactionClient) => {
       const series = await loadNumberSeriesEntryForShop(shop, "invoice");
       const reservation = await tx.$queryRaw<
         Array<{ seriesKey: string | null }>
@@ -525,7 +552,12 @@ async function deleteInvoiceRecord(
         LIMIT 1
         FOR UPDATE
       `;
-      if (!current[0]) return;
+      if (!current[0]) {
+        if (options?.bulk === true) {
+          throw new Error("Invoice already deleted.");
+        }
+        return;
+      }
       const reuse = await evaluateInvoiceNumberReuse(
         shop,
         {
@@ -591,8 +623,28 @@ async function deleteInvoiceRecord(
           eligibleForReuse: reuse.eligible,
         });
       }
-    }),
-  );
+  };
+
+  if (txClient) {
+    await run(txClient);
+    return;
+  }
+  await withBoundedDatabaseRetry(() => prisma.$transaction(run));
+}
+
+function invoiceActionFailure(
+  invoice: InvoiceLifecycleRow | null,
+  invoiceId: string | null,
+  error: string,
+): InvoiceActionResult {
+  return {
+    orderGid: invoice?.orderGid ?? "",
+    invoiceId: invoice?.id ?? invoiceId,
+    documentNumber: invoice?.documentNumber ?? null,
+    ok: false,
+    action: "failed",
+    error,
+  };
 }
 
 export async function deleteInvoicesByIds(
@@ -600,54 +652,112 @@ export async function deleteInvoicesByIds(
   invoiceIds: string[],
   options?: { confirmTestInvoice?: boolean; bulk?: boolean },
 ): Promise<InvoiceActionResult[]> {
-  const results: InvoiceActionResult[] = [];
-  const bulk = options?.bulk === true || invoiceIds.length > 1;
-  for (const invoiceId of invoiceIds) {
+  const uniqueIds = [...new Set(invoiceIds.map((id) => id.trim()).filter(Boolean))];
+  const bulk = options?.bulk === true || uniqueIds.length > 1;
+  const evaluated: Array<{
+    invoiceId: string;
+    invoice: InvoiceLifecycleRow | null;
+    error: string | null;
+  }> = [];
+
+  for (const invoiceId of uniqueIds) {
     const invoice = await loadInvoiceById(shop, invoiceId);
     if (!invoice) {
-      results.push({
-        orderGid: "",
+      evaluated.push({
         invoiceId,
-        documentNumber: null,
-        ok: false,
-        action: "failed",
+        invoice: null,
         error: "Invoice not found.",
       });
       continue;
     }
     const decision = await evaluateInvoiceDeletion(shop, invoice, options);
-    if (!decision.allowed) {
-      results.push({
-        orderGid: invoice.orderGid,
-        invoiceId: invoice.id,
-        documentNumber: invoice.documentNumber,
-        ok: false,
-        action: "failed",
-        error: decision.reason,
-      });
+    evaluated.push({
+      invoiceId,
+      invoice,
+      error: decision.allowed ? null : decision.reason,
+    });
+  }
+
+  const blocked = evaluated.filter((row) => row.error);
+  if (bulk && blocked.length > 0) {
+    const blocker = blocked[0]!;
+    const blockerLabel =
+      blocker.invoice?.documentNumber || blocker.invoiceId || "selected invoice";
+    return evaluated.map((row) =>
+      invoiceActionFailure(
+        row.invoice,
+        row.invoiceId,
+        row.error ||
+          `Bulk deletion cancelled because ${blockerLabel} is not eligible.`,
+      ),
+    );
+  }
+
+  const results: InvoiceActionResult[] = [];
+  const eligible = evaluated.filter((row) => row.invoice && !row.error);
+
+  if (bulk && eligible.length > 0) {
+    try {
+      await withBoundedDatabaseRetry(() =>
+        prisma.$transaction(
+          async (tx) => {
+            for (const row of eligible) {
+              await deleteInvoiceRecord(
+                shop,
+                row.invoice!,
+                {
+                  bulk: true,
+                  confirmTestInvoice: options?.confirmTestInvoice === true,
+                },
+                tx,
+              );
+            }
+          },
+          { maxWait: 8_000, timeout: 20_000 },
+        ),
+      );
+      return eligible.map((row) => ({
+        orderGid: row.invoice!.orderGid,
+        invoiceId: row.invoice!.id,
+        documentNumber: row.invoice!.documentNumber,
+        ok: true,
+        action: "deleted" as const,
+      }));
+    } catch (error) {
+      console.error("[invoice-delete] bulk transaction failed", error);
+      const safe = merchantSafeInvoiceDeleteError(error);
+      return eligible.map((row) =>
+        invoiceActionFailure(row.invoice, row.invoiceId, safe),
+      );
+    }
+  }
+
+  for (const row of evaluated) {
+    if (!row.invoice || row.error) {
+      results.push(invoiceActionFailure(row.invoice, row.invoiceId, row.error || "Invoice not found."));
       continue;
     }
     try {
-      await deleteInvoiceRecord(shop, invoice, {
+      await deleteInvoiceRecord(shop, row.invoice, {
         bulk,
         confirmTestInvoice: options?.confirmTestInvoice === true,
       });
       results.push({
-        orderGid: invoice.orderGid,
-        invoiceId: invoice.id,
-        documentNumber: invoice.documentNumber,
+        orderGid: row.invoice.orderGid,
+        invoiceId: row.invoice.id,
+        documentNumber: row.invoice.documentNumber,
         ok: true,
         action: "deleted",
       });
     } catch (error) {
-      results.push({
-        orderGid: invoice.orderGid,
-        invoiceId: invoice.id,
-        documentNumber: invoice.documentNumber,
-        ok: false,
-        action: "failed",
-        error: error instanceof Error ? error.message : "Invoice could not be deleted.",
-      });
+      console.error("[invoice-delete] single transaction failed", error);
+      results.push(
+        invoiceActionFailure(
+          row.invoice,
+          row.invoice.id,
+          merchantSafeInvoiceDeleteError(error),
+        ),
+      );
     }
   }
   return results;
@@ -675,6 +785,19 @@ export async function deleteInvoicesForOrders(
       continue;
     }
     invoiceIds.push(current.id);
+  }
+  if (missing.length > 0 && (orderGids.length > 1 || invoiceIds.length > 0)) {
+    const blocker = missing[0]!;
+    return [
+      ...missing,
+      ...invoiceIds.map((invoiceId) =>
+        invoiceActionFailure(
+          null,
+          invoiceId,
+          `Bulk deletion cancelled because ${blocker.orderGid || "a selected invoice"} was not found.`,
+        ),
+      ),
+    ];
   }
   const deleted = await deleteInvoicesByIds(shop, invoiceIds, {
     ...options,

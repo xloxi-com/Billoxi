@@ -8,6 +8,7 @@ import type {
 import {
   Await,
   PrefetchPageLinks,
+  redirect,
   useFetcher,
   useLoaderData,
   useLocation,
@@ -44,6 +45,7 @@ import { SalesOrderLiveDocument } from "../components/sales-order-live-document"
 import { PageLoader } from "../components/page-loader";
 import { useCurrentSalesOrderRefresh } from "../use-current-sales-order-refresh";
 import { requireAdminAuth } from "../shopify-context.server";
+import { embeddedAppPath, embeddedAppPathFromWindow } from "../embedded-path";
 import {
   fetchSalesOrderDocument,
   fetchSalesOrderList,
@@ -495,6 +497,9 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   const order = orderResult.value;
 
   if (!order) {
+    if (isInvoice) {
+      throw redirect(embeddedAppPath(request, "/app/invoice"));
+    }
     throw new Response("Order not found", { status: 404 });
   }
 
@@ -1070,9 +1075,14 @@ export async function action({
         });
       }
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Failed to delete invoice";
-      return Response.json({ ok: false, error: message }, { status: 400 });
+      console.error("[invoice-delete] detail action failed", error);
+      const { merchantSafeInvoiceDeleteError } = await import(
+        "../invoice-lifecycle.server"
+      );
+      return Response.json(
+        { ok: false, error: merchantSafeInvoiceDeleteError(error) },
+        { status: 400 },
+      );
     }
     // Lock install/auto paid-order backfill so deleted invoices stay gone.
     await ensureInvoiceOrderNumbersSynced(session.shop);
@@ -1096,9 +1106,11 @@ export async function action({
     try {
       await voidOrdersInvoice(session.shop, [orderGid]);
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Failed to void invoice";
-      return Response.json({ ok: false, error: message }, { status: 400 });
+      console.error("[invoice-void] detail action failed", error);
+      return Response.json(
+        { ok: false, error: "Invoice could not be voided." },
+        { status: 400 },
+      );
     }
     invalidateSalesOrderDocumentCache(session.shop, orderGid);
     invalidateDraftOrderDocumentCache(session.shop, orderGid);
@@ -2761,7 +2773,7 @@ function SalesOrderDocumentPageInner() {
         return;
       } else if (result.document === "delete-invoice") {
         shopify.toast.show(t("detail.toast.invoiceDeleted"));
-        navigate(listPath);
+        navigate(embeddedAppPathFromWindow(listPath));
         return;
       } else if (result.document === "delete-packing-slip") {
         shopify.toast.show(t("detail.toast.packingDeleted"));

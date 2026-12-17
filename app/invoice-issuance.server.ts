@@ -228,7 +228,7 @@ export async function loadIssuedInvoiceDocument(
     throw new InvoiceLinkAmbiguousError(resolution.invoices);
   }
   const requested = resolution.status === "found" ? resolution.invoice : null;
-  if (options.invoiceId && !requested) {
+  if (resolution.status === "missing" || (options.invoiceId && !requested)) {
     return null;
   }
   const snapshot = await loadInvoiceFinancialSnapshot(

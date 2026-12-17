@@ -4,13 +4,14 @@ import type {
   LinksFunction,
   LoaderFunctionArgs,
 } from "react-router";
+import { redirect, useRouteError } from "react-router";
 import { cachedClientLoader } from "../client-page-cache";
 import { invoiceListClientCache } from "../invoice-list-client-cache";
-import { useRouteError } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { renderEmbeddedRouteError } from "../embedded-route-error";
 
 import { requireAdminAuth } from "../shopify-context.server";
+import { embeddedAppPath } from "../embedded-path";
 import {
   resolveInvoiceTemplateId,
   resolveSalesOrderTemplateId,
@@ -91,6 +92,19 @@ export async function loader({ request }: LoaderFunctionArgs) {
     session.shop,
     page.orders,
   );
+
+  const hasCursor = Boolean(url.searchParams.get("after") || url.searchParams.get("before"));
+  const hasFilters = Boolean(
+    params.query.trim() ||
+      params.paymentStatus ||
+      params.fulfillmentStatus,
+  );
+  if (hasCursor && page.orders.length === 0 && !hasFilters) {
+    url.pathname = "/app/invoice";
+    url.searchParams.delete("after");
+    url.searchParams.delete("before");
+    throw redirect(`${url.pathname}${url.search}` || embeddedAppPath(request, "/app/invoice"));
+  }
 
   // Heal refunded invoices in the background — never block list TTFB.
   const healCandidates = page.orders.filter((order) => {

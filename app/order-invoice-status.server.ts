@@ -808,7 +808,14 @@ export async function unmarkOrdersInvoiced(
   const results = await deleteInvoicesForOrders(shop, gids, options);
   const deleted = results.filter((row) => row.ok).length;
   if (deleted === 0) {
-    throw new Error(results[0]?.error || "Invoice could not be deleted.");
+    const { merchantSafeInvoiceDeleteError } = await import(
+      "./invoice-lifecycle.server"
+    );
+    throw new Error(
+      merchantSafeInvoiceDeleteError(
+        new Error(results[0]?.error || "Invoice could not be deleted."),
+      ),
+    );
   }
   return deleted;
 }

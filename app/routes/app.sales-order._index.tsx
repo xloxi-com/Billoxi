@@ -74,6 +74,7 @@ import {
 import enTranslations from "@shopify/polaris/locales/en.json";
 import salesOrdersStyles from "../sales-orders.css?url";
 import { useCurrentSalesOrderRefresh } from "../use-current-sales-order-refresh";
+import { embeddedAppPathFromWindow } from "../embedded-path";
 
 import {
   CREDIT_NOTE_INDEX_COLUMNS,
@@ -573,8 +574,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     .getAll("orderIds")
     .map((value) => String(value).trim())
     .filter(Boolean);
+  const invoiceIdsFromForm = formData
+    .getAll("invoiceIds")
+    .map((value) => String(value).trim())
+    .filter(Boolean);
 
-  if (orderIds.length === 0) {
+  if (
+    orderIds.length === 0 &&
+    !(intent === "delete-invoice" && invoiceIdsFromForm.length > 0)
+  ) {
     return Response.json(
       { ok: false, error: "No orders selected" },
       { status: 400 },
@@ -679,24 +687,52 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   if (intent === "delete-invoice") {
     const gids = orderIds.map((orderId) => toOrderGid(orderId));
+    const invoiceIds = invoiceIdsFromForm;
     const confirmTestInvoice =
       String(formData.get("confirmTestInvoice") || "") === "1";
     let results;
     try {
-      results = await unmarkOrdersInvoicedDetailed(session.shop, gids, {
-        confirmTestInvoice,
-      });
+      if (invoiceIds.length > 0) {
+        const { deleteInvoicesByIds } = await import("../invoice-lifecycle.server");
+        results = await deleteInvoicesByIds(session.shop, invoiceIds, {
+          confirmTestInvoice,
+          bulk: invoiceIds.length > 1 || gids.length > 1,
+        });
+      } else {
+        results = await unmarkOrdersInvoicedDetailed(session.shop, gids, {
+          confirmTestInvoice,
+        });
+      }
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Failed to delete invoice";
-      return Response.json({ ok: false, error: message }, { status: 400 });
-    }
-    const deleted = results.filter((row) => row.ok).length;
-    if (deleted === 0) {
+      console.error("[invoice-delete] action failed", error);
       return Response.json(
         {
           ok: false,
-          error: results[0]?.error || "Invoice could not be deleted.",
+          error: "Invoice could not be deleted.",
+          document: "delete-invoice" as const,
+        },
+        { status: 400 },
+      );
+    }
+    const deletedRows = results.filter((row) => row.ok);
+    const failedRows = results.filter((row) => !row.ok);
+    if (failedRows.length > 0 || deletedRows.length === 0) {
+      const identifying =
+        failedRows.find((row) => row.documentNumber) ??
+        failedRows[0] ??
+        results[0];
+      const label =
+        identifying?.documentNumber || identifying?.invoiceId || "Invoice";
+      const { merchantSafeInvoiceDeleteError } = await import(
+        "../invoice-lifecycle.server"
+      );
+      return Response.json(
+        {
+          ok: false,
+          error: `${label}: ${merchantSafeInvoiceDeleteError(
+            new Error(identifying?.error || "Invoice could not be deleted."),
+          )}`,
+          document: "delete-invoice" as const,
           results,
         },
         { status: 400 },
@@ -705,13 +741,21 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // Lock install/auto paid-order backfill so deleted invoices stay gone.
     await ensureInvoiceOrderNumbersSynced(session.shop);
     invalidateSalesOrdersCache(session.shop);
+    const deletedOrderIds = [
+      ...new Set(
+        deletedRows.flatMap((row) => {
+          const numeric = row.orderGid.split("/").pop() || "";
+          return [row.orderGid, numeric].filter(Boolean);
+        }),
+      ),
+    ];
     return Response.json({
       ok: true,
-      deleted,
+      deleted: deletedRows.length,
       results,
       document: "delete-invoice" as const,
-      orderId: orderIds[0] ?? null,
-      orderIds,
+      orderId: deletedOrderIds[0] ?? orderIds[0] ?? null,
+      orderIds: deletedOrderIds.length > 0 ? deletedOrderIds : orderIds,
     });
   }
 
@@ -783,9 +827,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         orderIds.map((orderId) => toOrderGid(orderId)),
       );
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Failed to void invoice";
-      return Response.json({ ok: false, error: message }, { status: 400 });
+      console.error("[invoice-void] action failed", error);
+      return Response.json(
+        { ok: false, error: "Invoice could not be voided.", document: "void-invoice" as const },
+        { status: 400 },
+      );
     }
     invalidateSalesOrdersCache(session.shop);
     return Response.json({
@@ -1341,9 +1387,10 @@ export default function SalesOrderPage() {
 
   const openOrderDocument = useCallback(
     (orderGid: string) => {
-      navigate(resolveOrderPath(orderGid));
+      if (isBusy) return;
+      navigate(embeddedAppPathFromWindow(resolveOrderPath(orderGid)));
     },
-    [navigate, resolveOrderPath],
+    [isBusy, navigate, resolveOrderPath],
   );
 
   const activeTemplateId = useCallback(() => {
@@ -1663,14 +1710,22 @@ export default function SalesOrderPage() {
   ]);
 
   const handleDeleteInvoices = useCallback(() => {
-    if (selectedResources.length === 0 || isConverting) return;
+    if (selectedResources.length === 0 || isConverting || isBusy) return;
     const formData = new FormData();
     formData.set("intent", "delete-invoice");
+    const selectedInvoiceIds: string[] = [];
     for (const orderId of selectedResources) {
       formData.append("orderIds", orderId);
+      const order = orders.find((row) => row.id === orderId);
+      if (order?.invoiceId) selectedInvoiceIds.push(order.invoiceId);
+    }
+    if (selectedInvoiceIds.length === selectedResources.length) {
+      for (const invoiceId of selectedInvoiceIds) {
+        formData.append("invoiceIds", invoiceId);
+      }
     }
     convertFetcher.submit(formData, { method: "post" });
-  }, [convertFetcher, isConverting, orders, selectedResources]);
+  }, [convertFetcher, isBusy, isConverting, orders, selectedResources]);
 
   const handleDeleteCreditNotes = useCallback(() => {
     if (selectedResources.length === 0 || isConverting) return;
@@ -1713,7 +1768,7 @@ export default function SalesOrderPage() {
   }, [convertFetcher, isConverting, selectedResources]);
 
   const handleVoidInvoices = useCallback(() => {
-    if (selectedResources.length === 0 || isConverting) return;
+    if (selectedResources.length === 0 || isConverting || isBusy) return;
     const formData = new FormData();
     formData.set("intent", "void-invoice");
     for (const orderId of selectedResources) {
@@ -1723,7 +1778,7 @@ export default function SalesOrderPage() {
     }
     if (!formData.getAll("orderIds").length) return;
     convertFetcher.submit(formData, { method: "post" });
-  }, [convertFetcher, isConverting, orders, selectedResources]);
+  }, [convertFetcher, isBusy, isConverting, orders, selectedResources]);
 
   const handleSaveAsDraft = useCallback(() => {
     if (selectedResources.length !== 1 || isConverting) return;
@@ -2271,6 +2326,10 @@ export default function SalesOrderPage() {
       if (result.error && typeof shopify !== "undefined" && shopify.toast) {
         shopify.toast.show(String(result.error), { isError: true });
       }
+      if (isInvoiceList) {
+        markInvoiceListNeedsFreshLoad();
+        revalidator.revalidate();
+      }
       return;
     }
 
@@ -2369,13 +2428,23 @@ export default function SalesOrderPage() {
               ),
         );
         clearSelection();
+        markInvoiceListNeedsFreshLoad();
         if (isInvoiceList) {
-          markInvoiceListNeedsFreshLoad();
           const params = new URLSearchParams(searchParams);
-          params.set("fresh", String(Date.now()));
-          setSearchParams(params, { replace: true, preventScrollReset: true });
-        } else {
-          markInvoiceListNeedsFreshLoad();
+          const emptiedPage =
+            orders.length > 0 &&
+            orders.every((order) => patchedIds.has(order.id));
+          if (
+            emptiedPage &&
+            (params.has("after") || params.has("before"))
+          ) {
+            params.delete("after");
+            params.delete("before");
+            params.delete("fresh");
+            setSearchParams(params, { replace: true, preventScrollReset: true });
+          } else {
+            revalidator.revalidate();
+          }
         }
       } else if (result.document === "delete-credit-note") {
         setOrders((prev) =>
@@ -3066,7 +3135,11 @@ export default function SalesOrderPage() {
                   ? t("list.emptyNoInvoicesFound")
                   : t("list.emptyNoOrdersFound")
       }
-      description={t("list.emptyFilterTry")}
+      description={
+        isInvoiceList
+          ? t("list.emptyNoInvoicesYetDesc")
+          : t("list.emptyFilterTry")
+      }
       withIllustration
     />
   ) : isPackingSlipList ? (
@@ -3128,7 +3201,7 @@ export default function SalesOrderPage() {
       initials="IN"
       action={{
         content: t("list.goToSalesOrders"),
-        onAction: () => navigate("/app/sales-order"),
+        onAction: () => navigate(embeddedAppPathFromWindow("/app/sales-order")),
       }}
     />
   ) : (

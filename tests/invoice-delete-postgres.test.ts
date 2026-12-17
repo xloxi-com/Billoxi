@@ -341,4 +341,90 @@ describe("isolated postgres invoice deletion lifecycle", { skip: !isolated }, ()
     assert.equal(rendered.total, "680.50");
     assert.equal(rendered.balanceDue, "680.50");
   });
+
+  it("rejects mixed bulk deletion, already-deleted invoices, and last-invoice cleanup", async () => {
+    const prisma = (await import("../app/db.server.ts")).default;
+    const {
+      markOrderInvoicedWithSnapshot,
+      unmarkOrdersInvoicedDetailed,
+      voidOrdersInvoice,
+    } = await import("../app/order-invoice-status.server.ts");
+    const { deleteInvoicesByIds, loadInvoiceById } = await import(
+      "../app/invoice-lifecycle.server.ts"
+    );
+
+    const shop = "delete-mixed.myshopify.com";
+    const otherShop = "delete-mixed-b.myshopify.com";
+    await cleanup(prisma, [shop, otherShop]);
+
+    const eligibleOrder = "gid://shopify/Order/9101";
+    const issuedOrder = "gid://shopify/Order/9102";
+    await markOrderInvoicedWithSnapshot(shop, eligibleOrder, snapshot(shop, eligibleOrder));
+    await markOrderInvoicedWithSnapshot(shop, issuedOrder, snapshot(shop, issuedOrder));
+    await voidOrdersInvoice(shop, [eligibleOrder]);
+
+    const eligibleId = (
+      await prisma.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "OrderInvoiceStatus"
+        WHERE shop = ${shop} AND "orderGid" = ${eligibleOrder}
+      `
+    )[0]!.id;
+    const issuedId = (
+      await prisma.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "OrderInvoiceStatus"
+        WHERE shop = ${shop} AND "orderGid" = ${issuedOrder}
+      `
+    )[0]!.id;
+
+    const mixed = await deleteInvoicesByIds(shop, [eligibleId, issuedId], {
+      bulk: true,
+    });
+    assert.equal(mixed.every((row) => row.ok === false), true);
+    assert.match(
+      mixed.map((row) => row.error).join(" "),
+      /INV-|not eligible|cannot be permanently deleted/i,
+    );
+    assert.equal((await loadInvoiceById(shop, eligibleId))?.id, eligibleId);
+    assert.equal((await loadInvoiceById(shop, issuedId))?.id, issuedId);
+
+    const firstDelete = await deleteInvoicesByIds(shop, [eligibleId]);
+    assert.equal(firstDelete[0]?.ok, true);
+    const repeat = await deleteInvoicesByIds(shop, [eligibleId]);
+    assert.equal(repeat[0]?.ok, false);
+    assert.match(String(repeat[0]?.error), /not found/i);
+
+    const staleBulk = await unmarkOrdersInvoicedDetailed(shop, [
+      eligibleOrder,
+      issuedOrder,
+    ]);
+    assert.equal(staleBulk.every((row) => row.ok === false), true);
+    assert.equal((await loadInvoiceById(shop, issuedId))?.id, issuedId);
+
+    await voidOrdersInvoice(shop, [issuedOrder]);
+    const lastDelete = await unmarkOrdersInvoicedDetailed(shop, [issuedOrder]);
+    assert.equal(lastDelete[0]?.ok, true);
+    const remaining = await prisma.$queryRaw<Array<{ count: number }>>`
+      SELECT COUNT(*)::int AS count FROM "OrderInvoiceStatus" WHERE shop = ${shop}
+    `;
+    assert.equal(remaining[0]?.count, 0);
+    const reserved = await prisma.$queryRaw<
+      Array<{ documentNumber: string; lifecycleStatus: string }>
+    >`
+      SELECT "documentNumber", "lifecycleStatus"
+      FROM "DocumentNumberReservation"
+      WHERE shop = ${shop} AND "documentType" = 'invoice'
+      ORDER BY sequence
+    `;
+    assert.equal(reserved.length, 2);
+    assert.equal(reserved.every((row) => row.lifecycleStatus === "deleted"), true);
+
+    const otherId = (
+      await prisma.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "OrderInvoiceStatus" WHERE shop = ${otherShop}
+      `
+    )[0]?.id;
+    assert.equal(otherId, undefined);
+    const cross = await deleteInvoicesByIds(otherShop, [issuedId]);
+    assert.equal(cross[0]?.ok, false);
+  });
 });
