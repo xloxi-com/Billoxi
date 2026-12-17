@@ -211,11 +211,8 @@ export async function withFinancialWrite<T>(
     return fn();
   }
 
-  const mode = await getFinancialMaintenanceMode();
-  if (financialWritesArePaused(mode)) {
-    throw new FinancialMaintenanceError();
-  }
-
+  // One locked read decides the gate. Nested writes reuse this lease.
+  // Missing tables mean maintenance is not installed yet, so normal use continues.
   let leaseId: string | null = null;
   try {
     leaseId = await acquireFinancialWriteLease(shop, operation);
@@ -225,10 +222,6 @@ export async function withFinancialWrite<T>(
   }
 
   try {
-    const modeAfterLease = await getFinancialMaintenanceMode();
-    if (financialWritesArePaused(modeAfterLease)) {
-      throw new FinancialMaintenanceError();
-    }
     return await writeContext.run(true, fn);
   } finally {
     if (leaseId) await releaseFinancialWriteLease(leaseId);

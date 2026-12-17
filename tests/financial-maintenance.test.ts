@@ -66,6 +66,9 @@ describe("financial maintenance and webhook safety", () => {
     assert.match(maintenance, /FinancialMaintenanceState/);
     assert.match(maintenance, /FOR SHARE/);
     assert.match(maintenance, /waitForFinancialWriteDrain/);
+    assert.doesNotMatch(maintenance, /modeAfterLease/);
+    const paid = readFileSync("app/routes/webhooks.orders.paid.tsx", "utf8");
+    assert.doesNotMatch(paid, /maybeReplayPendingFinancialWebhooks/);
     assert.match(inbox, /FinancialWebhookInbox/);
     assert.match(inbox, /ON CONFLICT \(shop, "webhookId"\)/);
     assert.match(sql, /CREATE TABLE IF NOT EXISTS "FinancialMaintenanceState"/);

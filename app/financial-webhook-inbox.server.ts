@@ -332,6 +332,13 @@ export async function maybeReplayPendingFinancialWebhooks(options?: {
   try {
     const mode = await getFinancialMaintenanceMode();
     if (financialWritesArePaused(mode)) return;
+    const pending = await prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT id
+      FROM "FinancialWebhookInbox"
+      WHERE status IN ('pending', 'failed')
+      LIMIT 1
+    `;
+    if (!pending[0]) return;
     await replayPendingFinancialWebhooks({ limit: options?.limit ?? 10 });
   } catch (error) {
     if (error instanceof FinancialMaintenanceError) return;
