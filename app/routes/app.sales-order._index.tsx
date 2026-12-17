@@ -94,11 +94,14 @@ import {
 } from "../sales-order-ids";
 import {
   getInvoicedOrderGids,
-  markOrderInvoiced,
   unmarkOrdersInvoiced,
   voidOrdersInvoice,
 } from "../order-invoice-status.server";
 import { ensureInvoiceOrderNumbersSynced } from "../invoice-order-number-sync.server";
+import {
+  InvoiceIssuanceError,
+  issueInvoiceFromCurrentSalesOrder,
+} from "../invoice-issuance.server";
 import {
   markOrderDraft,
   unmarkOrdersDraft,
@@ -585,14 +588,28 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   if (intent === "convert-to-invoice") {
     invoiceNumbers = {};
-    await Promise.all(
-      orderIds.map(async (orderId) => {
-        const gid = toOrderGid(orderId);
-        const documentNumber = await markOrderInvoiced(session.shop, gid);
-        invoiceNumbers![orderId] = documentNumber;
-        invoiceNumbers![gid] = documentNumber;
-      }),
-    );
+    try {
+      await Promise.all(
+        orderIds.map(async (orderId) => {
+          const gid = toOrderGid(orderId);
+          const documentNumber = await issueInvoiceFromCurrentSalesOrder({
+            admin,
+            shop: session.shop,
+            orderGid: gid,
+          });
+          invoiceNumbers![orderId] = documentNumber;
+          invoiceNumbers![gid] = documentNumber;
+        }),
+      );
+    } catch (error) {
+      const status =
+        error instanceof InvoiceIssuanceError ? error.status : 500;
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Could not convert the selected Sales Orders to invoices.";
+      return Response.json({ ok: false, error: message }, { status });
+    }
     invalidateSalesOrdersCache(session.shop);
   }
 
@@ -805,14 +822,28 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   if (intent === "finalize-draft") {
     invoiceNumbers = {};
-    await Promise.all(
-      orderIds.map(async (orderId) => {
-        const gid = toOrderGid(orderId);
-        const documentNumber = await markOrderInvoiced(session.shop, gid);
-        invoiceNumbers![orderId] = documentNumber;
-        invoiceNumbers![gid] = documentNumber;
-      }),
-    );
+    try {
+      await Promise.all(
+        orderIds.map(async (orderId) => {
+          const gid = toOrderGid(orderId);
+          const documentNumber = await issueInvoiceFromCurrentSalesOrder({
+            admin,
+            shop: session.shop,
+            orderGid: gid,
+          });
+          invoiceNumbers![orderId] = documentNumber;
+          invoiceNumbers![gid] = documentNumber;
+        }),
+      );
+    } catch (error) {
+      const status =
+        error instanceof InvoiceIssuanceError ? error.status : 500;
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Could not finalize the selected draft invoices.";
+      return Response.json({ ok: false, error: message }, { status });
+    }
     invalidateSalesOrdersCache(session.shop);
     return Response.json({
       ok: true,

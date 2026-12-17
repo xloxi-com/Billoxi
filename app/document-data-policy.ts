@@ -43,11 +43,15 @@ export function resolveDocumentDataPolicy(
   }
 }
 
-/** Current Sales Order mapping is isolated to live sales-order documents. */
+/**
+ * Current Shopify mapping is used for live Sales Orders and draft invoices.
+ * Issued invoices render from a captured snapshot, or from historical mapping
+ * when no snapshot exists.
+ */
 export function usesCurrentSalesOrderMapping(
   policy: DocumentDataPolicy | undefined,
 ): boolean {
-  return policy === "current-sales-order";
+  return policy === "current-sales-order" || policy === "draft-invoice";
 }
 
 /**

@@ -82,6 +82,11 @@ import {
 } from "../sales-order-ids";
 import { resolveDocumentDataPolicy } from "../document-data-policy";
 import {
+  InvoiceIssuanceError,
+  issueInvoiceFromCurrentSalesOrder,
+  loadIssuedInvoiceDocument,
+} from "../invoice-issuance.server";
+import {
   loadInvoiceSettingsForShop,
   loadNumberSeriesEntryForShop,
   loadSelectedTemplateForShop,
@@ -94,7 +99,6 @@ import {
   ensureInvoiceDocumentNumbers,
   getInvoicedMetaByOrderGids,
   getInvoicedOrderGids,
-  markOrderInvoiced,
   unmarkOrdersInvoiced,
   voidOrdersInvoice,
   updateInvoiceDocumentDetails,
@@ -328,7 +332,12 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
         shop: session.shop,
         bypassCache,
       })
-    : fetchSalesOrderDocument(admin, orderGid, {
+    : isInvoice
+      ? loadIssuedInvoiceDocument(admin, orderGid, {
+          shop: session.shop,
+          bypassCache,
+        })
+      : fetchSalesOrderDocument(admin, orderGid, {
         asCreditNote: isCreditNote,
         asReturn: isReturn,
         shop: session.shop,
@@ -600,7 +609,11 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
         planHasCapability(planId, "autoInvoice")
       ) {
         orderInvoiced = true;
-        void markOrderInvoiced(session.shop, order.id)
+        void issueInvoiceFromCurrentSalesOrder({
+          admin,
+          shop: session.shop,
+          orderGid: order.id,
+        })
           .then(() => invalidateSalesOrdersCache(session.shop))
           .catch((error) => {
             console.error("[sales-order] Paid self-heal failed", error);
@@ -794,7 +807,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { session } = await requireAdminAuth(request);
+  const { session, admin } = await requireAdminAuth(request);
   const orderId = params.orderId;
   if (!orderId) {
     return Response.json({ ok: false, error: "Order not found" }, { status: 404 });
@@ -816,7 +829,21 @@ export async function action({ request, params }: ActionFunctionArgs) {
   }
 
   if (intent === "convert-to-invoice") {
-    await markOrderInvoiced(session.shop, orderGid);
+    try {
+      await issueInvoiceFromCurrentSalesOrder({
+        admin,
+        shop: session.shop,
+        orderGid,
+      });
+    } catch (error) {
+      const status =
+        error instanceof InvoiceIssuanceError ? error.status : 500;
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Could not convert this Sales Order to an invoice.";
+      return Response.json({ ok: false, error: message }, { status });
+    }
     invalidateSalesOrderDocumentCache(session.shop, orderGid);
     invalidateDraftOrderDocumentCache(session.shop, orderGid);
     invalidateSalesOrdersCache(session.shop);
@@ -827,7 +854,21 @@ export async function action({ request, params }: ActionFunctionArgs) {
   }
 
   if (intent === "finalize-draft") {
-    await markOrderInvoiced(session.shop, orderGid);
+    try {
+      await issueInvoiceFromCurrentSalesOrder({
+        admin,
+        shop: session.shop,
+        orderGid,
+      });
+    } catch (error) {
+      const status =
+        error instanceof InvoiceIssuanceError ? error.status : 500;
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Could not finalize this draft invoice.";
+      return Response.json({ ok: false, error: message }, { status });
+    }
     invalidateSalesOrderDocumentCache(session.shop, orderGid);
     invalidateDraftOrderDocumentCache(session.shop, orderGid);
     invalidateSalesOrdersCache(session.shop);

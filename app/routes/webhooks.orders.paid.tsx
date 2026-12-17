@@ -1,7 +1,7 @@
 import type { ActionFunctionArgs } from "react-router";
-import { authenticate } from "../shopify.server";
+import { authenticate, unauthenticated } from "../shopify.server";
 import { assertValidShopifyWebhookHmac } from "../webhook-hmac.server";
-import { markOrderInvoiced } from "../order-invoice-status.server";
+import { issueInvoiceFromCurrentSalesOrder } from "../invoice-issuance.server";
 import { invalidateCurrentOrderViews } from "../webhook-order-invalidation.server";
 import { loadInvoiceSettingsForShop } from "../shop-settings.server";
 import { shopHasCapability } from "../plan-access.server";
@@ -33,7 +33,7 @@ function orderGidFromPaidPayload(payload: unknown): string | null {
  */
 export const action = async ({ request }: ActionFunctionArgs) => {
   await assertValidShopifyWebhookHmac(request);
-  const { shop, topic, payload } = await authenticate.webhook(request);
+  const { shop, topic, payload, admin } = await authenticate.webhook(request);
 
   console.log(`Received ${topic} webhook for ${shop}`);
 
@@ -56,7 +56,13 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       return new Response();
     }
 
-    const documentNumber = await markOrderInvoiced(shop, orderGid);
+    const adminClient =
+      admin ?? (await unauthenticated.admin(shop)).admin;
+    const documentNumber = await issueInvoiceFromCurrentSalesOrder({
+      admin: adminClient,
+      shop,
+      orderGid,
+    });
     invalidateCurrentOrderViews(shop, orderGid);
     console.log(
       `orders/paid: auto-invoiced ${orderGid} → ${documentNumber || "(existing)"}`,

@@ -24,6 +24,7 @@ import { isSmtpReadyForSend } from "../smtp-settings";
 import { getShopPlanIdForGating, smtpReadyForPlan } from "../plan-access";
 import { INVOICED_VIEW_INDEX } from "../sales-orders";
 import { ensureAutoCreditNotesForOrders } from "../auto-credit-note.server";
+import { overlayInvoiceSnapshotListTotals } from "../invoice-issuance.server";
 import SalesOrdersListPage, {
   action,
   headers as salesOrdersHeaders,
@@ -85,6 +86,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
   ]);
   const selectedTemplateId = resolveSalesOrderTemplateId(
     shopSelectedTemplateId,
+  );
+  page.orders = await overlayInvoiceSnapshotListTotals(
+    session.shop,
+    page.orders,
   );
 
   // Heal refunded invoices in the background — never block list TTFB.

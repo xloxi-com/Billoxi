@@ -527,6 +527,140 @@ export async function markOrderInvoiced(shop: string, orderGid: string) {
   return documentNumber;
 }
 
+function isUniqueViolation(error: unknown) {
+  return (
+    (error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2002") ||
+    (typeof error === "object" &&
+      error &&
+      "code" in error &&
+      ((error as { code?: string }).code === "23505" ||
+        (error as { code?: string }).code === "P2002")) ||
+    /\b23505\b/.test(error instanceof Error ? error.message : String(error))
+  );
+}
+
+/**
+ * Allocate an invoice number and persist the financial snapshot in one
+ * database transaction. Existing invoice numbers and snapshots are preserved.
+ */
+export async function markOrderInvoicedWithSnapshot(
+  shop: string,
+  orderGid: string,
+  snapshot: {
+    shop: string;
+    orderGid: string;
+  },
+): Promise<string> {
+  if (snapshot.shop !== shop || snapshot.orderGid !== orderGid) {
+    throw new Error("Invoice snapshot tenant does not match the issuing shop.");
+  }
+
+  const series = await loadNumberSeriesEntryForShop(shop, "invoice");
+  const payload = JSON.stringify(snapshot);
+
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    try {
+      const issued = await prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`
+          SELECT pg_advisory_xact_lock(hashtext(${`billoxi-invoice:${shop}`}))
+        `;
+
+        const existing = await tx.$queryRaw<
+          Array<{ documentNumber: string | null }>
+        >`
+          SELECT "documentNumber"
+          FROM "OrderInvoiceStatus"
+          WHERE shop = ${shop}
+            AND "orderGid" = ${orderGid}
+          FOR UPDATE
+        `;
+
+        if (existing[0]?.documentNumber) {
+          return {
+            documentNumber: existing[0].documentNumber,
+            sequence: null as number | null,
+            created: false,
+          };
+        }
+
+        const allocated = await allocateNextInvoiceNumber(shop, series);
+
+        if (existing[0]) {
+          const updated = await tx.$executeRaw`
+            UPDATE "OrderInvoiceStatus"
+            SET
+              sequence = ${allocated.sequence},
+              "documentNumber" = ${allocated.documentNumber},
+              "financialSnapshot" = ${payload}::jsonb,
+              "snapshotCapturedAt" = CURRENT_TIMESTAMP,
+              "updatedAt" = CURRENT_TIMESTAMP
+            WHERE shop = ${shop}
+              AND "orderGid" = ${orderGid}
+              AND "documentNumber" IS NULL
+              AND "financialSnapshot" IS NULL
+          `;
+          if (Number(updated) === 0) {
+            const raced = await tx.$queryRaw<
+              Array<{ documentNumber: string | null }>
+            >`
+              SELECT "documentNumber"
+              FROM "OrderInvoiceStatus"
+              WHERE shop = ${shop}
+                AND "orderGid" = ${orderGid}
+              LIMIT 1
+            `;
+            if (raced[0]?.documentNumber) {
+              return {
+                documentNumber: raced[0].documentNumber,
+                sequence: null,
+                created: false,
+              };
+            }
+            throw new Error("Invoice snapshot could not be saved.");
+          }
+        } else {
+          await tx.$executeRaw`
+            INSERT INTO "OrderInvoiceStatus" (
+              id, shop, "orderGid", "invoicedAt", sequence, "documentNumber",
+              "financialSnapshot", "snapshotCapturedAt", "createdAt", "updatedAt"
+            )
+            VALUES (
+              ${randomUUID()},
+              ${shop},
+              ${orderGid},
+              CURRENT_TIMESTAMP,
+              ${allocated.sequence},
+              ${allocated.documentNumber},
+              ${payload}::jsonb,
+              CURRENT_TIMESTAMP,
+              CURRENT_TIMESTAMP,
+              CURRENT_TIMESTAMP
+            )
+          `;
+        }
+
+        return {
+          documentNumber: allocated.documentNumber,
+          sequence: allocated.sequence,
+          created: true,
+        };
+      });
+
+      if (issued.created && issued.sequence != null) {
+        await raiseNumberSeriesNextSequence(shop, "invoice", issued.sequence + 1);
+      }
+      void unmarkOrdersDraft(shop, [orderGid]).catch(() => {});
+      return issued.documentNumber;
+    } catch (error) {
+      if (isUniqueViolation(error) && attempt < 7) continue;
+      throw error;
+    }
+  }
+
+  throw new Error("Invoice number could not be allocated.");
+}
+
 /** Clear invoiced flags (e.g. after fixing false positives from sales-order print). */
 export async function clearAllOrderInvoiceStatuses() {
   if (hasInvoiceDelegate()) {

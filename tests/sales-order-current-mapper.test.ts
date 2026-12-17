@@ -38,6 +38,8 @@ describe("document data policy", () => {
 
   it("keeps issued invoices, credit notes, packing slips and returns off the current mapper", () => {
     assert.equal(resolveDocumentDataPolicy("invoice"), "issued-invoice");
+    assert.equal(resolveDocumentDataPolicy("draft"), "draft-invoice");
+    assert.equal(usesCurrentSalesOrderMapping("draft-invoice"), true);
     assert.equal(resolveDocumentDataPolicy("credit-note"), "credit-note");
     assert.equal(resolveDocumentDataPolicy("packing-slip"), "packing-slip");
     assert.equal(resolveDocumentDataPolicy("return"), "return-document");

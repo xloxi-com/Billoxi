@@ -58,6 +58,21 @@ describe("current Sales Order entry points", () => {
     const bulk = readFileSync("app/sales-order-bulk-pdf.server.ts", "utf8");
     const list = readFileSync("app/routes/app.sales-order._index.tsx", "utf8");
     const invoice = readFileSync("app/routes/app.invoice._index.tsx", "utf8");
+    const convertDetail = readFileSync(
+      "app/routes/app.sales-order.$orderId.tsx",
+      "utf8",
+    );
+    const paidWebhook = readFileSync("app/routes/webhooks.orders.paid.tsx", "utf8");
+    const extensionConvert = readFileSync(
+      "app/routes/extension-document-convert.tsx",
+      "utf8",
+    );
+    const invoiceExport = readFileSync(
+      "app/routes/app.sales-order.export.$orderId.tsx",
+      "utf8",
+    );
+    const invoicePrint = readFileSync("app/extension-print-pages.server.ts", "utf8");
+    const invoiceBulk = readFileSync("app/sales-order-bulk-pdf.server.ts", "utf8");
     const extensionDownload = readFileSync(
       "app/routes/extension-dom-download.tsx",
       "utf8",
@@ -72,6 +87,16 @@ describe("current Sales Order entry points", () => {
     assert.match(bulk, /dataPolicy: "current-sales-order"/);
     assert.match(list, /totalsPolicy: "current"/);
     assert.match(invoice, /totalsPolicy: "original"/);
+    assert.match(invoice, /overlayInvoiceSnapshotListTotals/);
+    assert.match(convertDetail, /issueInvoiceFromCurrentSalesOrder/);
+    assert.match(convertDetail, /loadIssuedInvoiceDocument/);
+    assert.match(paidWebhook, /issueInvoiceFromCurrentSalesOrder/);
+    assert.match(extensionConvert, /issueInvoiceFromCurrentSalesOrder/);
+    assert.match(invoiceExport, /loadIssuedInvoiceDocument/);
+    assert.match(invoicePrint, /loadIssuedInvoiceDocument/);
+    assert.match(invoiceBulk, /loadIssuedInvoiceDocument/);
+    assert.doesNotMatch(convertDetail, /markOrderInvoiced\(/);
+    assert.doesNotMatch(paidWebhook, /markOrderInvoiced\(/);
     assert.match(detail, /return defaultShouldRevalidate;/);
     assert.match(list, /useCurrentSalesOrderRefresh/);
     assert.match(detail, /pendingFreshDocumentActionRef/);
@@ -96,12 +121,13 @@ describe("current Sales Order entry points", () => {
       false,
     );
     assert.equal(
-      (exp.match(/fetchSalesOrderDocument\(/g) || []).length >= 5,
+      (exp.match(/fetchSalesOrderDocument\(/g) || []).length >= 4,
       true,
     );
+    assert.match(exp, /loadIssuedInvoiceDocument/);
     assert.match(
       exp,
-      /fetchSalesOrderDocument\(admin, orderGid, \{\n\s+asCreditNote: true/,
+      /fetchSalesOrderDocument\(admin, orderGid, \{\r?\n\s+asCreditNote: true/,
     );
     assert.match(
       exp,

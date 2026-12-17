@@ -1956,6 +1956,7 @@ export async function fetchSalesOrderDocument(
         mappedTotals.tax === "0.00" ||
         mappedTotals.tax === "0.000";
       document.lineItems = mappedLines.lineItems.map((item) => ({
+        id: item.id,
         title: item.title,
         variantTitle: item.variantTitle,
         imageUrl: item.imageUrl,

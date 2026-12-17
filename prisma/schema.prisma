@@ -120,6 +120,9 @@ model OrderInvoiceStatus {
   customerNote   String?
   terms          String?
   voidedAt       DateTime?
+  /// Immutable financial snapshot captured when this invoice was issued.
+  financialSnapshot Json?
+  snapshotCapturedAt DateTime?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 

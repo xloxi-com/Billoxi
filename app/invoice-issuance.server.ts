@@ -1,0 +1,231 @@
+import { fetchSalesOrderDocument, invalidateSalesOrderDocumentCache } from "./sales-order-document.server";
+import {
+  applyInvoiceFinancialSnapshot,
+  assertInvoiceDocumentIssuable,
+  captureInvoiceFinancialSnapshot,
+  InvoiceIssuanceError,
+} from "./invoice-financial-snapshot";
+import {
+  invoiceSnapshotStoreReady,
+  loadInvoiceFinancialSnapshot,
+  loadInvoiceFinancialSnapshots,
+} from "./invoice-snapshot.server";
+import {
+  getInvoicedMetaByOrderGids,
+  markOrderInvoicedWithSnapshot,
+} from "./order-invoice-status.server";
+import { invalidateSalesOrdersCache } from "./sales-orders.server";
+import type { SalesOrderDocumentData } from "./sales-order-document";
+
+type AdminClient = {
+  graphql: (
+    query: string,
+    options?: { variables?: Record<string, unknown> },
+  ) => Promise<Response>;
+};
+
+const issuanceInFlight = new Map<string, Promise<string>>();
+
+function issuanceKey(shop: string, orderGid: string) {
+  return `${shop}|${orderGid}`;
+}
+
+async function fetchCurrentSalesOrderForInvoice(
+  admin: AdminClient,
+  shop: string,
+  orderGid: string,
+) {
+  invalidateSalesOrderDocumentCache(shop, orderGid);
+  return fetchSalesOrderDocument(admin, orderGid, {
+    shop,
+    bypassCache: true,
+    dataPolicy: "current-sales-order",
+  });
+}
+
+/**
+ * Convert a Sales Order to an issued invoice using the latest current Shopify
+ * mapping, then persist an immutable financial snapshot.
+ *
+ * Already-issued invoices are returned as-is. Legacy invoices without a
+ * snapshot are not reconstructed from today's Shopify order.
+ */
+export async function issueInvoiceFromCurrentSalesOrder(args: {
+  admin: AdminClient;
+  shop: string;
+  orderGid: string;
+}): Promise<string> {
+  const key = issuanceKey(args.shop, args.orderGid);
+  const existingFlight = issuanceInFlight.get(key);
+  if (existingFlight) return existingFlight;
+
+  const flight = issueInvoiceFromCurrentSalesOrderOnce(args).finally(() => {
+    issuanceInFlight.delete(key);
+  });
+  issuanceInFlight.set(key, flight);
+  return flight;
+}
+
+async function issueInvoiceFromCurrentSalesOrderOnce(args: {
+  admin: AdminClient;
+  shop: string;
+  orderGid: string;
+}): Promise<string> {
+  const shop = args.shop.trim();
+  const orderGid = args.orderGid.trim();
+  if (!shop || !orderGid) {
+    throw new InvoiceIssuanceError(
+      "missing-identity",
+      "Shop and order are required to convert an invoice.",
+      400,
+    );
+  }
+
+  const existingMeta = await getInvoicedMetaByOrderGids(shop, [orderGid]);
+  const existing = existingMeta.get(orderGid);
+  const existingSnapshot = await loadInvoiceFinancialSnapshot(shop, orderGid);
+  if (existing?.documentNumber && existingSnapshot) {
+    return existing.documentNumber;
+  }
+  if (existing?.documentNumber && !existingSnapshot) {
+    // Issued before snapshot support, or snapshot storage is not migrated yet.
+    // Do not rebuild historical invoices from the current Shopify order.
+    return existing.documentNumber;
+  }
+
+  if (!(await invoiceSnapshotStoreReady())) {
+    throw new InvoiceIssuanceError(
+      "snapshot-store-unavailable",
+      "Invoice snapshot storage is not available. Apply the additive invoice snapshot migration before converting.",
+      503,
+    );
+  }
+
+  let current: SalesOrderDocumentData | null;
+  try {
+    current = await fetchCurrentSalesOrderForInvoice(
+      args.admin,
+      shop,
+      orderGid,
+    );
+  } catch (error) {
+    const message =
+      error instanceof Error
+        ? error.message
+        : "Shopify order could not be loaded for invoice conversion.";
+    throw new InvoiceIssuanceError("shopify-fetch-failed", message, 502);
+  }
+
+  assertInvoiceDocumentIssuable(current);
+  const snapshot = captureInvoiceFinancialSnapshot({
+    shop,
+    orderGid,
+    document: current,
+  });
+
+  const documentNumber = await markOrderInvoicedWithSnapshot(
+    shop,
+    orderGid,
+    snapshot,
+  );
+  if (!documentNumber) {
+    throw new InvoiceIssuanceError(
+      "number-allocation-failed",
+      "Invoice number could not be allocated.",
+      500,
+    );
+  }
+
+  const stored = await loadInvoiceFinancialSnapshot(shop, orderGid);
+  if (!stored) {
+    const racedMeta = await getInvoicedMetaByOrderGids(shop, [orderGid]);
+    const raced = racedMeta.get(orderGid);
+    // A concurrent winner may be a legacy invoice that must not be rewritten.
+    if (raced?.documentNumber) return raced.documentNumber;
+    throw new InvoiceIssuanceError(
+      "snapshot-persist-failed",
+      "Invoice issuance rolled back because the financial snapshot was not saved.",
+      500,
+    );
+  }
+
+  invalidateSalesOrderDocumentCache(shop, orderGid);
+  invalidateSalesOrdersCache(shop);
+  return documentNumber;
+}
+
+/** Render an issued invoice from its snapshot, or from legacy historical mapping. */
+export async function loadIssuedInvoiceDocument(
+  admin: AdminClient,
+  orderGid: string,
+  options: { shop: string; bypassCache?: boolean },
+): Promise<SalesOrderDocumentData | null> {
+  const snapshot = await loadInvoiceFinancialSnapshot(options.shop, orderGid);
+  if (!snapshot) {
+    return fetchSalesOrderDocument(admin, orderGid, {
+      shop: options.shop,
+      bypassCache: options.bypassCache,
+      dataPolicy: "issued-invoice",
+    });
+  }
+
+  let live: SalesOrderDocumentData | null = null;
+  try {
+    live = await fetchSalesOrderDocument(admin, orderGid, {
+      shop: options.shop,
+      bypassCache: true,
+      dataPolicy: "current-sales-order",
+    });
+  } catch {
+    live = await fetchSalesOrderDocument(admin, orderGid, {
+      shop: options.shop,
+      bypassCache: true,
+      dataPolicy: "issued-invoice",
+    });
+  }
+  return applyInvoiceFinancialSnapshot(live, snapshot);
+}
+
+export async function overlayInvoiceSnapshotListTotals<
+  T extends {
+    id: string;
+    total: string;
+    balanceDue?: string;
+    paymentStatusKey?: string;
+  },
+>(shop: string, orders: T[]): Promise<T[]> {
+  const snapshots = await loadInvoiceFinancialSnapshots(
+    shop,
+    orders.map((order) => order.id),
+  );
+  if (snapshots.size === 0) return orders;
+
+  return orders.map((order) => {
+    const snapshot = snapshots.get(order.id);
+    if (!snapshot) return order;
+    const paid = String(order.paymentStatusKey || "").toUpperCase() === "PAID";
+    const invoiceBalance = paid ? "0.00" : snapshot.issueBalanceDue;
+    let formatter: Intl.NumberFormat;
+    try {
+      formatter = new Intl.NumberFormat("en-IN", {
+        style: "currency",
+        currency: snapshot.currencyCode,
+      });
+    } catch {
+      return {
+        ...order,
+        total: snapshot.total,
+        ...(order.balanceDue != null ? { balanceDue: invoiceBalance } : {}),
+      };
+    }
+    return {
+      ...order,
+      total: formatter.format(Number(snapshot.total)),
+      ...(order.balanceDue != null
+        ? { balanceDue: formatter.format(Number(invoiceBalance)) }
+        : {}),
+    };
+  });
+}
+
+export { InvoiceIssuanceError };

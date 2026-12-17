@@ -12,6 +12,7 @@ import {
   loadDocumentTemplateSettings,
   loadSalesOrderTemplateSettings,
 } from "./sales-order-document.server";
+import { loadIssuedInvoiceDocument } from "./invoice-issuance.server";
 import {
   getSalesOrderDocumentDetails,
   getSalesOrderDocumentNumbersByOrderGids,
@@ -115,7 +116,7 @@ async function loadInvoicePrintPage(args: {
     shopSelectedSalesOrderTemplateId,
   );
   const [order, template, invoiceMeta] = await Promise.all([
-    fetchSalesOrderDocument(args.admin, orderGid, { shop: args.shop }),
+    loadIssuedInvoiceDocument(args.admin, orderGid, { shop: args.shop }),
     loadDocumentTemplateSettings(args.shop, "invoice", templateId, args.admin),
     getInvoicedMetaByOrderGids(args.shop, [orderGid]),
   ]);

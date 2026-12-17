@@ -2,7 +2,7 @@ import type { LoaderFunctionArgs } from "react-router";
 
 import { createDomDownloadTicket } from "../extension-dom-download-ticket.server";
 import { extensionPublicOrigin } from "../extension-public-origin.server";
-import { markOrderInvoiced } from "../order-invoice-status.server";
+import { issueInvoiceFromCurrentSalesOrder } from "../invoice-issuance.server";
 import { markOrderPackingSlip } from "../order-packing-slip-status.server";
 import { markOrderReturn } from "../order-return-status.server";
 import { toOrderGid } from "../sales-order-document";
@@ -63,7 +63,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
     return corsPreflight(request);
   }
 
-  const { session, cors } = await withAdminCors(request);
+  const { session, admin, cors } = await withAdminCors(request);
   const url = new URL(request.url);
   const orderId = String(url.searchParams.get("orderId") || "")
     .replace(/^gid:\/\/shopify\/Order\//i, "")
@@ -94,7 +94,11 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
   try {
     if (documentKind === "invoice") {
-      await markOrderInvoiced(session.shop, orderGid);
+      await issueInvoiceFromCurrentSalesOrder({
+        admin,
+        shop: session.shop,
+        orderGid,
+      });
     } else if (documentKind === "packing-slip") {
       await markOrderPackingSlip(session.shop, orderGid);
     } else {

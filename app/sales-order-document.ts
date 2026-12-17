@@ -576,6 +576,8 @@ export type SalesOrderDocumentData = {
   /** Shopify Admin order note (`order.note`), when present. */
   orderNote: string;
   lineItems: Array<{
+    /** Shopify line item GID when the current mapper captured it. */
+    id?: string;
     title: string;
     /** Variant label, e.g. "Large / Red". Empty for default variant. */
     variantTitle: string;

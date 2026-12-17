@@ -18,6 +18,7 @@ import {
   fetchSalesOrderDocument,
   loadDocumentTemplateSettings,
 } from "./sales-order-document.server";
+import { loadIssuedInvoiceDocument } from "./invoice-issuance.server";
 import { fetchDraftOrderDocument } from "./shopify-draft-orders.server";
 import { toDraftOrderGid } from "./sales-order-ids";
 import { getSalesOrderDocumentNumbersByOrderGids } from "./sales-order-number.server";
@@ -416,7 +417,7 @@ async function prepareOrdersForPdf(args: {
         const meta = invoiceMeta.get(orderGid);
         if (!meta) return null;
 
-        const order = await fetchSalesOrderDocument(args.admin, orderGid, {
+        const order = await loadIssuedInvoiceDocument(args.admin, orderGid, {
           shop: args.shop,
         });
         if (!order) return null;

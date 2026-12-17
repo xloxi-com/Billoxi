@@ -7,6 +7,7 @@ import {
   loadDocumentTemplateSettings,
   loadSalesOrderTemplateSettings,
 } from "../sales-order-document.server";
+import { loadIssuedInvoiceDocument } from "../invoice-issuance.server";
 import { fetchDraftOrderDocument } from "../shopify-draft-orders.server";
 import {
   getSalesOrderDocumentDetails,
@@ -409,7 +410,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     );
 
     const [order, template, invoiceMeta] = await Promise.all([
-      fetchSalesOrderDocument(admin, orderGid, { shop: session.shop }),
+      loadIssuedInvoiceDocument(admin, orderGid, { shop: session.shop }),
       loadDocumentTemplateSettings(session.shop, "invoice", templateId, admin),
       getInvoicedMetaByOrderGids(session.shop, [orderGid]),
     ]);
