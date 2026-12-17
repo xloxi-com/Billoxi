@@ -73,6 +73,7 @@ import {
 } from "@shopify/polaris-icons";
 import enTranslations from "@shopify/polaris/locales/en.json";
 import salesOrdersStyles from "../sales-orders.css?url";
+import { useCurrentSalesOrderRefresh } from "../use-current-sales-order-refresh";
 
 import {
   CREDIT_NOTE_INDEX_COLUMNS,
@@ -448,7 +449,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       session.shop,
       params,
       resolveSalesOrderTemplateId(shopSelectedTemplateId),
-      { orderAccess },
+      { orderAccess, totalsPolicy: "current" },
     ),
   );
   const [shopSelectedTemplateId, smtpSettings, planId, page] =
@@ -478,6 +479,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     creditNoteTemplateId: null as string | null,
     packingSlipTemplateId: null as string | null,
     returnTemplateId: null as string | null,
+    refreshedAt: new Date().toISOString(),
     shopDomain: session.shop,
     apiKey: process.env.SHOPIFY_API_KEY || "",
     scopeError: null as string | null,
@@ -487,7 +489,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 const salesOrderListCache = createAppPageClientCache();
 
 export async function clientLoader(args: ClientLoaderFunctionArgs) {
-  return cachedClientLoader(salesOrderListCache, args);
+  // Current Sales Order list totals must not reuse a 45–120s client cache.
+  return cachedClientLoader(salesOrderListCache, args, { bypassCache: true });
 }
 
 export function shouldRevalidate({
@@ -916,13 +919,21 @@ function ListPerfHelpers({
   onChanged: () => void;
   resolvePath: (orderGid: string) => string;
 }) {
-  const pollFetcher = useFetcher<typeof action>();
   const prefetchFetcher = useFetcher();
-  const handledPollDataRef = useRef<unknown>(null);
   const busyRef = useRef(busy);
   busyRef.current = busy;
-  const submitRef = useRef(pollFetcher.submit);
-  submitRef.current = pollFetcher.submit;
+  const revalidator = useRevalidator();
+  useCurrentSalesOrderRefresh({
+    enabled: listMode === "sales-order",
+    paused: busy,
+    revalidator: {
+      state: revalidator.state,
+      revalidate: () => {
+        if (busyRef.current) return;
+        onChanged();
+      },
+    },
+  });
   const prefetchStateRef = useRef(prefetchFetcher.state);
   prefetchStateRef.current = prefetchFetcher.state;
   const loadRef = useRef(prefetchFetcher.load);
@@ -930,34 +941,6 @@ function ListPerfHelpers({
   const lastPrefetchPathRef = useRef("");
   const resolvePathRef = useRef(resolvePath);
   resolvePathRef.current = resolvePath;
-
-  useEffect(() => {
-    if (listMode !== "sales-order") return;
-
-    const POLL_MS = 45_000;
-    const id = window.setInterval(() => {
-      if (document.visibilityState !== "visible") return;
-      if (busyRef.current) return;
-      const formData = new FormData();
-      formData.set("intent", "reload-list");
-      submitRef.current(formData, { method: "post" });
-    }, POLL_MS);
-    return () => window.clearInterval(id);
-  }, [listMode]);
-
-  useEffect(() => {
-    if (pollFetcher.state !== "idle" || !pollFetcher.data) return;
-    if (handledPollDataRef.current === pollFetcher.data) return;
-    handledPollDataRef.current = pollFetcher.data;
-    const result = pollFetcher.data as {
-      ok?: boolean;
-      document?: string;
-      changed?: boolean;
-    };
-    if (result.ok && result.document === "reload" && result.changed !== false) {
-      onChanged();
-    }
-  }, [pollFetcher.data, pollFetcher.state, onChanged]);
 
   useEffect(() => {
     const root = document.querySelector(".sales-orders-page");
@@ -3604,10 +3587,36 @@ export default function SalesOrderPage() {
           disabled={isBusy || revalidator.state !== "idle" || undefined}
           onClick={handleReload}
         >
-          {t("list.reload")}
+          {isInvoiceList ||
+          isCreditNoteList ||
+          isPackingSlipList ||
+          isReturnList ||
+          isDraftList
+            ? t("list.reload")
+            : t("sync.refreshFromShopify")}
         </s-button>
         <div className="sales-orders-page" ref={pageRef}>
         {columnsMenuPortal}
+        {!isInvoiceList &&
+        !isCreditNoteList &&
+        !isPackingSlipList &&
+        !isReturnList &&
+        !isDraftList ? (
+          <div role="status" aria-live="polite" style={{ marginBottom: 12 }}>
+            {revalidator.state !== "idle" ? (
+              <p>{t("sync.refreshing")}</p>
+            ) : (
+              <p>
+                {data.refreshedAt
+                  ? `${t("sync.synced")} · ${t("sync.lastRefreshed").replace(
+                      "{time}",
+                      new Date(data.refreshedAt).toLocaleString(language),
+                    )}`
+                  : t("sync.failed")}
+              </p>
+            )}
+          </div>
+        ) : null}
         {(isDraftList || isReturnList) && data.scopeError ? (
           <div style={{ marginBottom: 16 }}>
             <Banner

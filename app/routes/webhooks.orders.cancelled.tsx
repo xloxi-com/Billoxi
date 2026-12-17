@@ -5,6 +5,7 @@ import {
   maybeAutoCreateCreditNote,
   orderGidFromWebhookPayload,
 } from "../auto-credit-note.server";
+import { invalidateCurrentOrderViews } from "../webhook-order-invalidation.server";
 
 /**
  * When an order is cancelled and Advanced Credit Notes → Auto on cancel is on,
@@ -21,6 +22,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     console.warn("orders/cancelled: missing order id", { shop });
     return new Response();
   }
+  invalidateCurrentOrderViews(shop, orderGid);
 
   try {
     const result = await maybeAutoCreateCreditNote(

@@ -101,7 +101,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
   let kind: DocumentKind = documentKind;
   let shop: string | null = null;
 
-  if (ticketId) {
+  if (ticketId && documentKind !== "sales-order") {
     const cached = peekExtensionDownloadTicket(ticketId);
     if (cached) {
       payload = cached.payload;

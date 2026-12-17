@@ -44,20 +44,28 @@ import { getSalesOrderDocumentNumbersByOrderGids } from "./sales-order-number.se
 import { getInvoicedOrderGids } from "./order-invoice-status.server";
 import type { StoreDetails } from "./store-details";
 import type { Prisma } from "@prisma/client";
+import {
+  resolveFetchDocumentDataPolicy,
+  usesCurrentSalesOrderMapping,
+  type DocumentDataPolicy,
+} from "./document-data-policy";
+import {
+  CurrentSalesOrderMappingError,
+  mapCurrentSalesOrderLineItems,
+  mapCurrentSalesOrderTotals,
+} from "./sales-order-current-mapper";
+import {
+  executeAdminGraphql,
+  fetchRemainingOrderLineItems,
+  ShopifyOrderFetchError,
+} from "./shopify-order-pagination.server";
+import { currentOrderGeneration } from "./order-sync-state.server";
+import { formatMoneyAmount } from "./money";
 
 const ORDER_DOCUMENT_TTL_MS = 300_000;
 const orderDocumentCache = new Map<
   string,
   { expires: number; value: SalesOrderDocumentData }
->();
-
-const SIDEBAR_LIST_TTL_MS = 60_000;
-const sidebarListCache = new Map<
-  string,
-  {
-    expires: number;
-    data: import("./sales-order-document").CustomerOrderListItem[];
-  }
 >();
 
 type CachedDocumentTemplate = {
@@ -79,18 +87,12 @@ export function invalidateSalesOrderDocumentCache(
 ) {
   if (!shop && !orderGid) {
     orderDocumentCache.clear();
-    sidebarListCache.clear();
     return;
   }
   for (const key of orderDocumentCache.keys()) {
     if (shop && !key.startsWith(`${shop}|`)) continue;
     if (orderGid && !key.includes(`|${orderGid}|`)) continue;
     orderDocumentCache.delete(key);
-  }
-  if (shop) {
-    for (const key of sidebarListCache.keys()) {
-      if (key.startsWith(`${shop}|`)) sidebarListCache.delete(key);
-    }
   }
 }
 
@@ -735,6 +737,7 @@ type OrderNode = {
   phone?: string | null;
   paymentGatewayNames?: string[] | null;
   displayFinancialStatus?: string | null;
+  displayFulfillmentStatus?: string | null;
   fulfillmentOrders?: {
     nodes?: Array<{
       fulfillAt?: string | null;
@@ -799,11 +802,27 @@ type OrderNode = {
     countryCodeV2?: string | null;
     phone?: string | null;
   } | null;
+  updatedAt?: string | null;
+  currencyCode?: string | null;
+  presentmentCurrencyCode?: string | null;
+  taxesIncluded?: boolean | null;
+  cancelledAt?: string | null;
+  currentSubtotalLineItemsQuantity?: number | null;
   currentSubtotalPriceSet?: { shopMoney?: { amount: string; currencyCode: string } };
   currentTotalDiscountsSet?: { shopMoney?: { amount: string; currencyCode: string } };
+  currentShippingPriceSet?: { shopMoney?: { amount: string; currencyCode: string } };
+  currentCartDiscountAmountSet?: { shopMoney?: { amount: string; currencyCode: string } };
+  currentTotalDutiesSet?: { shopMoney?: { amount: string; currencyCode: string } } | null;
+  currentTotalAdditionalFeesSet?: { shopMoney?: { amount: string; currencyCode: string } } | null;
   totalShippingPriceSet?: { shopMoney?: { amount: string; currencyCode: string } };
   currentTotalTaxSet?: { shopMoney?: { amount: string; currencyCode: string } };
   currentTotalPriceSet?: { shopMoney?: { amount: string; currencyCode: string } };
+  currentTaxLines?: Array<{
+    title?: string | null;
+    rate?: number | null;
+    ratePercentage?: number | null;
+    priceSet?: { shopMoney?: { amount: string } };
+  }>;
   /** Original order amounts (unchanged after refunds). */
   subtotalPriceSet?: { shopMoney?: { amount: string; currencyCode: string } };
   totalDiscountsSet?: { shopMoney?: { amount: string; currencyCode: string } };
@@ -892,14 +911,20 @@ type OrderNode = {
   }>;
   lineItems?: {
     nodes: Array<{
+      id?: string | null;
       title: string;
       variantTitle?: string | null;
       name?: string | null;
       quantity: number;
+      currentQuantity?: number | null;
       /** Snapshot on the line — remains when variant is deleted/unlinked. */
       sku?: string | null;
       originalUnitPriceSet?: { shopMoney?: { amount: string } };
       discountedTotalSet?: { shopMoney?: { amount: string } };
+      discountedUnitPriceSet?: { shopMoney?: { amount: string; currencyCode?: string } };
+      discountedUnitPriceAfterAllDiscountsSet?: {
+        shopMoney?: { amount: string; currencyCode?: string };
+      };
       originalTotalSet?: { shopMoney?: { amount: string } };
       totalDiscountSet?: { shopMoney?: { amount: string } };
       priceAfterAllDiscountsBeforeTaxesSet?: { shopMoney?: { amount: string } };
@@ -924,6 +949,10 @@ type OrderNode = {
         } | null;
       } | null;
     }>;
+    pageInfo?: {
+      hasNextPage?: boolean | null;
+      endCursor?: string | null;
+    } | null;
   };
 };
 
@@ -1248,30 +1277,46 @@ export async function fetchSalesOrderDocument(
     asReturn?: boolean;
     shop?: string;
     bypassCache?: boolean;
+    dataPolicy?: DocumentDataPolicy;
+    paginationRetry?: number;
   },
 ): Promise<SalesOrderDocumentData | null> {
+  const policy = resolveFetchDocumentDataPolicy(options);
+  const currentPolicy = usesCurrentSalesOrderMapping(policy);
   const shopKey = options?.shop || "_";
-  const cacheKey = `${shopKey}|${orderGid}|cn:${options?.asCreditNote ? "1" : "0"}|ret:${options?.asReturn ? "1" : "0"}`;
-  if (!options?.bypassCache) {
+  const cacheKey = `${shopKey}|${orderGid}|cn:${options?.asCreditNote ? "1" : "0"}|ret:${options?.asReturn ? "1" : "0"}|policy:${policy}`;
+  // Current Sales Order reads stay network-fresh: Worker isolates do not share
+  // in-memory invalidation after orders/edited or orders/updated.
+  const bypassCache = Boolean(options?.bypassCache) || currentPolicy;
+  const fetchGeneration = currentOrderGeneration(shopKey, orderGid);
+  if (!bypassCache) {
     const cached = orderDocumentCache.get(cacheKey);
     if (cached && cached.expires > Date.now()) {
       return cached.value;
     }
   }
 
-  const [response, multiCurrency] = await Promise.all([
-    admin.graphql(
+  const [payload, multiCurrency] = await Promise.all([
+    executeAdminGraphql(
+      admin,
     `#graphql
       query SalesOrderDocument($id: ID!) {
         order(id: $id) {
           id
           name
           createdAt
+          updatedAt
+          currencyCode
+          presentmentCurrencyCode
+          taxesIncluded
+          cancelledAt
+          currentSubtotalLineItemsQuantity
           note
           email
           phone
           paymentGatewayNames
           displayFinancialStatus
+          displayFulfillmentStatus
           fulfillmentOrders(first: 10) {
             nodes {
               fulfillAt
@@ -1395,9 +1440,19 @@ export async function fetchSalesOrderDocument(
           }
           currentSubtotalPriceSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
           currentTotalDiscountsSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
+          currentShippingPriceSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
+          currentCartDiscountAmountSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
+          currentTotalDutiesSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
+          currentTotalAdditionalFeesSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
           totalShippingPriceSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
           currentTotalTaxSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
           currentTotalPriceSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
+          currentTaxLines {
+            title
+            rate
+            ratePercentage
+            priceSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
+          }
           subtotalPriceSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
           totalDiscountsSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
           totalTaxSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
@@ -1487,23 +1542,27 @@ export async function fetchSalesOrderDocument(
           }
           lineItems(first: 100) {
             nodes {
+              id
               title
               variantTitle
               name
               quantity
+              currentQuantity
               sku
-              originalUnitPriceSet { shopMoney { amount } presentmentMoney { amount } }
-              originalTotalSet { shopMoney { amount } presentmentMoney { amount } }
-              totalDiscountSet { shopMoney { amount } presentmentMoney { amount } }
-              discountedTotalSet(withCodeDiscounts: true) { shopMoney { amount } presentmentMoney { amount } }
-              priceAfterAllDiscountsBeforeTaxesSet { shopMoney { amount } presentmentMoney { amount } }
+              originalUnitPriceSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
+              originalTotalSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
+              totalDiscountSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
+              discountedTotalSet(withCodeDiscounts: true) { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
+              discountedUnitPriceSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
+              discountedUnitPriceAfterAllDiscountsSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
+              priceAfterAllDiscountsBeforeTaxesSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
               discountAllocations {
-                allocatedAmountSet { shopMoney { amount } presentmentMoney { amount } }
+                allocatedAmountSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
               }
               taxLines {
                 rate
                 ratePercentage
-                priceSet { shopMoney { amount } presentmentMoney { amount } }
+                priceSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
               }
               image {
                 url
@@ -1525,25 +1584,64 @@ export async function fetchSalesOrderDocument(
                 }
               }
             }
+            pageInfo {
+              hasNextPage
+              endCursor
+            }
           }
         }
       }`,
-    { variables: { id: orderGid } },
+      { id: orderGid },
     ),
     options?.shop
       ? loadMultiCurrencySettingsForShop(options.shop)
       : Promise.resolve(null),
   ]);
 
-  const payload = await response.json();
-  if (payload?.errors?.length) {
+  if (Array.isArray(payload?.errors) && payload.errors.length) {
     console.error(
       "Sales order document GraphQL errors:",
       JSON.stringify(payload.errors, null, 2),
     );
+    if (currentPolicy) {
+      throw new ShopifyOrderFetchError(
+        "graphql",
+        "Shopify GraphQL returned errors for the current Sales Order.",
+      );
+    }
   }
-  const order = payload?.data?.order as OrderNode | null | undefined;
+  const order = (payload?.data as { order?: OrderNode | null } | undefined)
+    ?.order;
   if (!order) return null;
+
+  try {
+    const completeNodes = await fetchRemainingOrderLineItems(
+      admin,
+      orderGid,
+      {
+        nodes: (order.lineItems?.nodes ?? []) as Array<{ id?: string | null }>,
+        pageInfo: order.lineItems?.pageInfo,
+      },
+      order.updatedAt ?? null,
+    );
+    order.lineItems = {
+      nodes: completeNodes as NonNullable<OrderNode["lineItems"]>["nodes"],
+      pageInfo: { hasNextPage: false, endCursor: null },
+    };
+  } catch (error) {
+    if (
+      error instanceof ShopifyOrderFetchError &&
+      error.code === "stale-pagination" &&
+      (options?.paginationRetry ?? 0) < 2
+    ) {
+      return fetchSalesOrderDocument(admin, orderGid, {
+        ...options,
+        bypassCache: true,
+        paginationRetry: (options?.paginationRetry ?? 0) + 1,
+      });
+    }
+    throw error;
+  }
 
   if (
     multiCurrency &&
@@ -1751,16 +1849,182 @@ export async function fetchSalesOrderDocument(
     deliveryMethodName: resolveDeliveryMethodNameFromOrder(order),
   };
 
+  if (currentPolicy) {
+    const currentCurrency =
+      (multiCurrency && usesPresentmentCurrency(multiCurrency.mode)
+        ? order.presentmentCurrencyCode
+        : order.currencyCode) ||
+      order.currentTotalPriceSet?.shopMoney?.currencyCode ||
+      currencyCode;
+    try {
+      const mappedLines = mapCurrentSalesOrderLineItems(
+        (order.lineItems?.nodes ?? []).map((item) => ({
+          id: item.id,
+          title: item.title,
+          variantTitle: resolveVariantTitle(item),
+          name: item.name,
+          sku: item.sku,
+          quantity: item.quantity,
+          currentQuantity: item.currentQuantity,
+          originalUnitPriceSet: item.originalUnitPriceSet,
+          originalTotalSet: item.originalTotalSet,
+          discountedTotalSet: item.discountedTotalSet,
+          discountedUnitPriceSet: item.discountedUnitPriceSet,
+          discountedUnitPriceAfterAllDiscountsSet:
+            item.discountedUnitPriceAfterAllDiscountsSet,
+          priceAfterAllDiscountsBeforeTaxesSet:
+            item.priceAfterAllDiscountsBeforeTaxesSet,
+          totalDiscountSet: item.totalDiscountSet,
+          discountAllocations: item.discountAllocations,
+          taxLines: item.taxLines,
+          imageUrl:
+            item.image?.url?.trim() ||
+            item.variant?.product?.featuredImage?.url?.trim() ||
+            "",
+          variantSku: item.variant?.sku?.trim() || item.sku?.trim() || "",
+          barcode: item.variant?.barcode?.trim() || "",
+          compareAtPrice: resolveCompareAtPrice(
+            item.variant,
+            formatMoneyAmount(
+              String(item.originalUnitPriceSet?.shopMoney?.amount ?? ""),
+              currentCurrency,
+            ) || "",
+          ),
+        })),
+        {
+          currencyCode: currentCurrency,
+          taxesIncluded: order.taxesIncluded === true,
+          currentTotalDiscounts:
+            formatMoneyAmount(
+              String(order.currentTotalDiscountsSet?.shopMoney?.amount ?? ""),
+              currentCurrency,
+            ) || undefined,
+        },
+      );
+      const mappedTotals = mapCurrentSalesOrderTotals(
+        {
+          taxesIncluded: order.taxesIncluded,
+          currencyCode: currentCurrency,
+          currentSubtotalLineItemsQuantity:
+            order.currentSubtotalLineItemsQuantity,
+          currentSubtotalPriceSet: order.currentSubtotalPriceSet,
+          currentTotalDiscountsSet: order.currentTotalDiscountsSet,
+          currentTotalTaxSet: order.currentTotalTaxSet,
+          currentShippingPriceSet: order.currentShippingPriceSet,
+          currentTotalPriceSet: order.currentTotalPriceSet,
+          currentCartDiscountAmountSet: order.currentCartDiscountAmountSet,
+          currentTotalDutiesSet: order.currentTotalDutiesSet,
+          currentTotalAdditionalFeesSet: order.currentTotalAdditionalFeesSet,
+          totalOutstandingSet: order.totalOutstandingSet,
+          totalReceivedSet: order.totalReceivedSet,
+          totalRefundedSet: order.totalRefundedSet,
+          displayFinancialStatus: order.displayFinancialStatus,
+          cancelledAt: order.cancelledAt,
+          currentTaxLines: order.currentTaxLines,
+        },
+        mappedLines,
+      );
+      const currentTaxSummary = (order.currentTaxLines ?? [])
+        .map((line) => {
+          const taxAmount = Number(line.priceSet?.shopMoney?.amount ?? 0);
+          if (!Number.isFinite(taxAmount) || taxAmount <= 0) return null;
+          const ratePercentage =
+            typeof line.ratePercentage === "number" &&
+            Number.isFinite(line.ratePercentage)
+              ? line.ratePercentage
+              : typeof line.rate === "number" && Number.isFinite(line.rate)
+                ? line.rate * 100
+                : 0;
+          const rate =
+            ratePercentage > 0 ? `${ratePercentage.toFixed(2)}%` : "0.00%";
+          const taxableAmount =
+            ratePercentage > 0
+              ? Math.round((taxAmount / (ratePercentage / 100)) * 100) / 100
+              : 0;
+          return {
+            title: line.title?.trim() || `Tax ${rate}`,
+            rate,
+            taxableAmount:
+              taxableAmount > 0 ? taxableAmount.toFixed(2) : "0.00",
+            taxAmount: taxAmount.toFixed(2),
+          };
+        })
+        .filter((row): row is NonNullable<typeof row> => row != null);
+
+      const orderTaxIsZero =
+        mappedTotals.tax === "0" ||
+        mappedTotals.tax === "0.00" ||
+        mappedTotals.tax === "0.000";
+      document.lineItems = mappedLines.lineItems.map((item) => ({
+        title: item.title,
+        variantTitle: item.variantTitle,
+        imageUrl: item.imageUrl,
+        quantity: item.quantity,
+        rate: item.rate,
+        compareAtPrice: item.compareAtPrice,
+        discount: item.discount,
+        discountPercentage: item.discountPercentage,
+        taxPercentage: orderTaxIsZero ? "0.00%" : item.taxPercentage,
+        taxAmount: orderTaxIsZero
+          ? mappedTotals.currencyCode === "JPY"
+            ? "0"
+            : "0.00"
+          : item.taxAmount,
+        amount: item.amount,
+        sku: item.sku,
+        barcode: item.barcode,
+        discountUnknown: item.discountUnknown,
+        taxUnknown: orderTaxIsZero ? false : item.taxUnknown,
+      }));
+      document.subtotal = mappedTotals.subtotal;
+      document.discount = mappedTotals.discount;
+      document.shippingPrice = mappedTotals.shippingPrice;
+      document.tax = mappedTotals.tax;
+      document.total = mappedTotals.total;
+      document.paidAmount = mappedTotals.paidAmount;
+      document.balanceDue = mappedTotals.balanceDue;
+      document.refundedAmount = mappedTotals.refundedAmount;
+      document.currencyCode = mappedTotals.currencyCode;
+      document.taxSummary = currentTaxSummary;
+      document.syncWarning = mappedTotals.syncWarning;
+      document.syncLimitation = mappedTotals.limitation;
+      document.reconciliationFailed = mappedTotals.reconciliationFailed === true;
+      document.refreshedAt = new Date().toISOString();
+      if (mappedTotals.reconciliationFailed) {
+        console.warn("[sales-order] current totals did not reconcile", {
+          shop: shopKey,
+          orderGid,
+          currencyCode: mappedTotals.currencyCode,
+          taxesIncluded: order.taxesIncluded === true,
+          currentQuantity: mappedTotals.currentQuantity,
+        });
+      }
+    } catch (error) {
+      if (error instanceof CurrentSalesOrderMappingError) {
+        throw error;
+      }
+      throw error;
+    }
+  }
+
+  const cacheIfFresh = (value: SalesOrderDocumentData) => {
+    if (currentPolicy) return value;
+    if (currentOrderGeneration(shopKey, orderGid) !== fetchGeneration) {
+      return value;
+    }
+    orderDocumentCache.set(cacheKey, {
+      expires: Date.now() + ORDER_DOCUMENT_TTL_MS,
+      value,
+    });
+    return value;
+  };
+
   if (options?.asCreditNote) {
     const creditNoteDoc = adaptDocumentForCreditNote(
       document,
       creditNoteRefundSourceFromOrder(order),
     );
-    orderDocumentCache.set(cacheKey, {
-      expires: Date.now() + ORDER_DOCUMENT_TTL_MS,
-      value: creditNoteDoc,
-    });
-    return creditNoteDoc;
+    return cacheIfFresh(creditNoteDoc);
   }
 
   if (options?.asReturn) {
@@ -1768,18 +2032,10 @@ export async function fetchSalesOrderDocument(
       document,
       returnDocumentSourceFromOrder(order),
     );
-    orderDocumentCache.set(cacheKey, {
-      expires: Date.now() + ORDER_DOCUMENT_TTL_MS,
-      value: returnDoc,
-    });
-    return returnDoc;
+    return cacheIfFresh(returnDoc);
   }
 
-  orderDocumentCache.set(cacheKey, {
-    expires: Date.now() + ORDER_DOCUMENT_TTL_MS,
-    value: document,
-  });
-  return document;
+  return cacheIfFresh(document);
 }
 
 export async function fetchSalesOrderList(
@@ -1794,13 +2050,8 @@ export async function fetchSalesOrderList(
     templateId?: string;
   },
 ): Promise<import("./sales-order-document").CustomerOrderListItem[]> {
-  const cacheKey = `${options?.shop || ""}|${options?.templateId || ""}|v3-original-total`;
-  const now = Date.now();
-  if (options?.shop) {
-    const hit = sidebarListCache.get(cacheKey);
-    if (hit && hit.expires > now) return hit.data;
-  }
-
+  // Sidebar totals are current Shopify totals. Isolate memory is not shared,
+  // so this list stays network-fresh instead of serving a 60s stale total.
   const response = await admin.graphql(
     `#graphql
       query SalesOrderSidebarList {
@@ -1827,10 +2078,7 @@ export async function fetchSalesOrderList(
 
   const payload = await response.json();
   if (payload?.errors?.length) {
-    console.error(
-      "Sales order list GraphQL errors:",
-      JSON.stringify(payload.errors, null, 2),
-    );
+    throw new Error("Shopify GraphQL returned errors for the Sales Order sidebar list.");
   }
 
   const nodes = (payload?.data?.orders?.nodes ?? []) as Array<{
@@ -1879,8 +2127,10 @@ export async function fetchSalesOrderList(
       node.billingAddress?.name?.trim() ||
       "Guest customer";
     const refunded = moneyAmount(node.totalRefundedSet?.shopMoney);
-    const totalMoney =
-      node.totalPriceSet?.shopMoney ?? node.currentTotalPriceSet?.shopMoney;
+    const totalMoney = node.currentTotalPriceSet?.shopMoney;
+    if (!totalMoney || totalMoney.amount == null || totalMoney.amount === "") {
+      throw new Error("Missing required current money field: currentTotalPriceSet");
+    }
 
     return {
       id: node.id,
@@ -1898,13 +2148,6 @@ export async function fetchSalesOrderList(
       invoiced: invoicedGids.has(node.id),
     };
   });
-
-  if (options?.shop) {
-    sidebarListCache.set(cacheKey, {
-      expires: Date.now() + SIDEBAR_LIST_TTL_MS,
-      data: list,
-    });
-  }
 
   return list;
 }

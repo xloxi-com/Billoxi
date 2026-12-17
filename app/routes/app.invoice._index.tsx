@@ -66,6 +66,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
         orderAccess: session.scope?.includes("read_all_orders")
           ? "all"
           : "recent",
+        totalsPolicy: "original",
       },
     ),
   );

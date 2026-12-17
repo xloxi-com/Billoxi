@@ -2,6 +2,11 @@ import type { LoaderFunctionArgs } from "react-router";
 
 import { createDomDownloadTicket } from "../extension-dom-download-ticket.server";
 import {
+  createExtensionPrintAccessToken,
+  verifyExtensionPrintAccessToken,
+} from "../extension-print-access.server";
+import { buildExtensionPrintPages } from "../extension-print-pages.server";
+import {
   buildExtensionPrintHtml,
   type PrintDocumentPayload,
 } from "../extension-print-html.server";
@@ -16,7 +21,8 @@ import type {
   TemplateEditorSettings,
 } from "../sales-order-document";
 import type { StoreDetails } from "../store-details";
-import { authenticate } from "../shopify.server";
+import { authenticate, unauthenticated } from "../shopify.server";
+import { getShopPlanIdForShop } from "../plan-access.server";
 import {
   assertOrderQuotaAllows,
   OrderQuotaExceededError,
@@ -128,7 +134,51 @@ export async function loader({ request }: LoaderFunctionArgs) {
   }
 
   const url = new URL(request.url);
+  const printToken = String(url.searchParams.get("printToken") || "").trim();
   const ticketId = String(url.searchParams.get("ticket") || "").trim();
+
+  if (printToken) {
+    const access = verifyExtensionPrintAccessToken(printToken);
+    if (!access) {
+      throwHtml(
+        request,
+        errorHtml(
+          "Print preview expired. Close and open Billoxi print again.",
+        ),
+        410,
+      );
+    }
+
+    try {
+      const { admin } = await unauthenticated.admin(access.shop);
+      const planId =
+        (await getShopPlanIdForShop(access.shop)) || PLACEHOLDER_CURRENT_PLAN_ID;
+      await assertOrderQuotaAllows(access.shop, planId, [
+        `gid://shopify/Order/${access.orderId}`,
+      ]);
+      const pages = await buildExtensionPrintPages({
+        admin,
+        shop: access.shop,
+        orderId: access.orderId,
+        documentKinds: parseDocumentKinds(access.documents),
+      });
+      const html = await buildExtensionPrintHtml(pages, {
+        autoprint: access.autoprint,
+      });
+      throwHtml(request, html, 200);
+    } catch (error) {
+      if (error instanceof Response) throw error;
+      if (error instanceof OrderQuotaExceededError) {
+        throwHtml(request, errorHtml(error.message), 403);
+      }
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Failed to refresh the print document";
+      console.error("[extension-document-print] live print failed:", error);
+      throwHtml(request, errorHtml(message), 409);
+    }
+  }
 
   if (ticketId) {
     const cached = peekExtensionPrintTicket(ticketId);
@@ -160,9 +210,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
   let session: Awaited<ReturnType<typeof authenticate.admin>>["session"];
   let billing: Awaited<ReturnType<typeof authenticate.admin>>["billing"];
+  let admin: Awaited<ReturnType<typeof authenticate.admin>>["admin"];
 
   try {
-    ({ session, billing } = await authenticate.admin(request));
+    ({ session, billing, admin } = await authenticate.admin(request));
   } catch (error) {
     if (error instanceof Response) {
       const status =
@@ -219,28 +270,38 @@ export async function loader({ request }: LoaderFunctionArgs) {
   }
 
   try {
-    const pages: PrintDocumentPayload[] = [];
+    const includesCurrentSalesOrder = documentKinds.includes("sales-order");
+    const pages: PrintDocumentPayload[] = includesCurrentSalesOrder
+      ? await buildExtensionPrintPages({
+          admin,
+          shop: session.shop,
+          orderId,
+          documentKinds,
+        })
+      : [];
 
-    for (const documentKind of documentKinds) {
-      const ticketResult = await createDomDownloadTicket({
-        request,
-        orderId,
-        documentKind,
-        shop: session.shop,
-      });
-      if (!("payload" in ticketResult)) {
-        throw new Error(ticketResult.error || `${documentKind} not found`);
+    if (!includesCurrentSalesOrder) {
+      for (const documentKind of documentKinds) {
+        const ticketResult = await createDomDownloadTicket({
+          request,
+          orderId,
+          documentKind,
+          shop: session.shop,
+        });
+        if (!("payload" in ticketResult)) {
+          throw new Error(ticketResult.error || `${documentKind} not found`);
+        }
+
+        pages.push({
+          order: ticketResult.payload.order as unknown as SalesOrderDocumentData,
+          settings:
+            ticketResult.payload.settings as unknown as TemplateEditorSettings,
+          storeDetails:
+            ticketResult.payload.storeDetails as unknown as StoreDetails,
+          templateId: String(ticketResult.payload.templateId || ""),
+          documentKind,
+        });
       }
-
-      pages.push({
-        order: ticketResult.payload.order as unknown as SalesOrderDocumentData,
-        settings:
-          ticketResult.payload.settings as unknown as TemplateEditorSettings,
-        storeDetails:
-          ticketResult.payload.storeDetails as unknown as StoreDetails,
-        templateId: String(ticketResult.payload.templateId || ""),
-        documentKind,
-      });
     }
 
     if (pages.length === 0) {
@@ -251,15 +312,25 @@ export async function loader({ request }: LoaderFunctionArgs) {
     }
 
     const html = await buildExtensionPrintHtml(pages, { autoprint });
-    const body = Buffer.from(html);
-    const ticket = createExtensionPrintTicket({
-      body,
-      contentType: "text/html; charset=utf-8",
-      fileName: "billoxi-print.html",
-      shop: session.shop,
-    });
-    // Relative for AdminPrintAction iframe; absolute when opening a new tab.
-    const relativeSrc = `/extension-document-print?ticket=${encodeURIComponent(ticket)}`;
+    let relativeSrc: string;
+    if (includesCurrentSalesOrder) {
+      const printToken = createExtensionPrintAccessToken({
+        shop: session.shop,
+        orderId,
+        documents: documentKinds,
+        autoprint,
+      });
+      relativeSrc = `/extension-document-print?printToken=${encodeURIComponent(printToken)}&t=${Date.now()}`;
+    } else {
+      const body = Buffer.from(html);
+      const ticket = createExtensionPrintTicket({
+        body,
+        contentType: "text/html; charset=utf-8",
+        fileName: "billoxi-print.html",
+        shop: session.shop,
+      });
+      relativeSrc = `/extension-document-print?ticket=${encodeURIComponent(ticket)}`;
+    }
     const src = autoprint
       ? `${extensionPublicOrigin(request)}${relativeSrc}`
       : relativeSrc;
@@ -293,12 +364,12 @@ export async function loader({ request }: LoaderFunctionArgs) {
       session.shop,
       orderId,
       documentKinds.join(","),
-      ticket,
-      body.byteLength,
+      includesCurrentSalesOrder ? "live" : "ticket",
+      html.length,
     );
 
     if (isPrep) {
-      return corsJson(request, { ok: true, ticket, src });
+      return corsJson(request, { ok: true, src });
     }
 
     throwHtml(request, html, 200);

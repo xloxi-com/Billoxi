@@ -660,8 +660,16 @@ async function prepareOrdersForPdf(args: {
     const orderGid = toOrderGid(orderId);
     const order = await fetchSalesOrderDocument(args.admin, orderGid, {
       shop: args.shop,
+      bypassCache: true,
+      dataPolicy: "current-sales-order",
     });
     if (!order) return null;
+    if (order.reconciliationFailed) {
+      throw new Response(
+        "Sales Order totals do not reconcile with Shopify. Refresh from Shopify and retry.",
+        { status: 409 },
+      );
+    }
 
     const documentNumber = documentNumbers.get(order.id) ?? order.name;
     const enrichedOrder = { ...order, documentNumber };

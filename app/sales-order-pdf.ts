@@ -540,13 +540,19 @@ function cellValue(
     case "rate":
       return `${currencyPrefix}${formatAmountDisplay(item.rate)}`;
     case "discount":
-      return `${currencyPrefix}${formatAmountDisplay(item.discount || 0)}`;
+      return item.discountUnknown
+        ? "—"
+        : `${currencyPrefix}${formatAmountDisplay(item.discount || 0)}`;
     case "discountPercentage":
-      return asText(item.discountPercentage) || "0,00%";
+      return item.discountUnknown
+        ? "—"
+        : asText(item.discountPercentage) || "0,00%";
     case "taxPercentage":
-      return asText(item.taxPercentage) || "0,00%";
+      return item.taxUnknown ? "—" : asText(item.taxPercentage) || "0,00%";
     case "taxAmount":
-      return `${currencyPrefix}${formatAmountDisplay(item.taxAmount || 0)}`;
+      return item.taxUnknown
+        ? "—"
+        : `${currencyPrefix}${formatAmountDisplay(item.taxAmount || 0)}`;
     case "amount":
       return `${currencyPrefix}${formatAmountDisplay(item.amount || 0)}`;
     default:

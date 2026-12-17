@@ -20,6 +20,7 @@ function Extension() {
   const [preparing, setPreparing] = useState(true);
   const [converting, setConverting] = useState(false);
   const [error, setError] = useState("");
+  const [previewNonce, setPreviewNonce] = useState(0);
 
   const orderGid = data?.selected?.[0]?.id;
   const orderId = orderGid ? String(orderGid).split("/").pop() : "";
@@ -73,6 +74,22 @@ function Extension() {
       cancelled = true;
     };
   }, [auth]);
+
+  useEffect(() => {
+    const refreshPreview = () => {
+      if (document.visibilityState === "visible") {
+        setPreviewNonce((value) => value + 1);
+      }
+    };
+    document.addEventListener("visibilitychange", refreshPreview);
+    window.addEventListener("focus", refreshPreview);
+    const intervalId = window.setInterval(refreshPreview, 30_000);
+    return () => {
+      document.removeEventListener("visibilitychange", refreshPreview);
+      window.removeEventListener("focus", refreshPreview);
+      window.clearInterval(intervalId);
+    };
+  }, []);
 
   // Lightweight convert flags only — do not block sales-order preview.
   useEffect(() => {
@@ -237,6 +254,7 @@ function Extension() {
     printPackingSlip,
     invoiceNeedsConvert,
     packingNeedsConvert,
+    previewNonce,
   ]);
 
   const convertSelected = async () => {

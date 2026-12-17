@@ -6,6 +6,7 @@
     "**/*.tsx",
     ".react-router/types/**/*"
   ],
+  "exclude": ["tests"],
   "compilerOptions": {
     "lib": ["DOM", "DOM.Iterable", "ES2022"],
     "strict": true,

@@ -41,6 +41,7 @@ import enTranslations from "@shopify/polaris/locales/en.json";
 
 import { SalesOrderLiveDocument } from "../components/sales-order-live-document";
 import { PageLoader } from "../components/page-loader";
+import { useCurrentSalesOrderRefresh } from "../use-current-sales-order-refresh";
 import { requireAdminAuth } from "../shopify-context.server";
 import {
   fetchSalesOrderDocument,
@@ -79,6 +80,7 @@ import {
   toDraftOrderGid,
   toOrderGid,
 } from "../sales-order-ids";
+import { resolveDocumentDataPolicy } from "../document-data-policy";
 import {
   loadInvoiceSettingsForShop,
   loadNumberSeriesEntryForShop,
@@ -330,7 +332,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
         asCreditNote: isCreditNote,
         asReturn: isReturn,
         shop: session.shop,
-        bypassCache,
+        bypassCache: bypassCache || documentMode === "sales-order",
+        dataPolicy: resolveDocumentDataPolicy(documentMode),
       });
 
   const [selectedMap, smtpSettings, planId] = await Promise.all([
@@ -1266,19 +1269,26 @@ export function shouldRevalidate({
   formMethod,
   currentUrl,
   nextUrl,
+  defaultShouldRevalidate,
 }: {
   formMethod?: string | null;
   currentUrl: URL;
   nextUrl: URL;
+  defaultShouldRevalidate: boolean;
 }) {
   if (formMethod && formMethod.toUpperCase() !== "GET") {
     bustPreviewClientCache();
     return true;
   }
-  return (
+  if (
     currentUrl.pathname !== nextUrl.pathname ||
     currentUrl.search !== nextUrl.search
-  );
+  ) {
+    return true;
+  }
+  // useRevalidator / focus refresh keep the same URL. Returning false here
+  // would skip the loader and leave current Sales Order totals stale.
+  return defaultShouldRevalidate;
 }
 
 /** Instant back/forward + second click: skip the server round-trip when warm. */
@@ -1288,7 +1298,10 @@ export async function clientLoader({
 }: ClientLoaderFunctionArgs) {
   const url = new URL(request.url);
   const key = previewCacheKeyFromUrl(url);
-  if (url.searchParams.get("fresh") !== "1") {
+  const isCurrentSalesOrderView =
+    url.pathname.includes("/app/sales-order/") &&
+    !url.pathname.includes("/export/");
+  if (url.searchParams.get("fresh") !== "1" && !isCurrentSalesOrderView) {
     const hit = previewClientCache.get(key);
     if (hit && hit.expires > Date.now()) return hit.data;
   }
@@ -1337,6 +1350,13 @@ export default function SalesOrderDocumentPage() {
   const documentPageRef = useRef<HTMLDivElement>(null);
   const actionRanRef = useRef(false);
   const handledConvertDataRef = useRef<unknown>(null);
+  const pendingFreshDocumentActionRef = useRef<
+    "print" | "download" | "send" | null
+  >(null);
+  const freshSnapshotReadyRef = useRef(false);
+  const freshRefreshStartedRef = useRef(false);
+  const freshSnapshotRequestedAtRef = useRef<string | null>(null);
+  const [freshExportPending, setFreshExportPending] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [isPrinting, setIsPrinting] = useState(false);
   const [isPreparingEmail, setIsPreparingEmail] = useState(false);
@@ -1349,6 +1369,7 @@ export default function SalesOrderDocumentPage() {
   const isDraft = data.documentMode === "draft";
   const isIssuedDocument =
     isInvoice || isCreditNote || isPackingSlip || isReturn || isDraft;
+
   const listPath = isCreditNote
     ? "/app/credit-note"
     : isInvoice
@@ -1394,6 +1415,23 @@ export default function SalesOrderDocumentPage() {
   const [convertInvoiceOpen, setConvertInvoiceOpen] = useState(false);
   const [createCreditNoteOpen, setCreateCreditNoteOpen] = useState(false);
   const [createCreditReason, setCreateCreditReason] = useState("");
+
+  useCurrentSalesOrderRefresh({
+    enabled: !isIssuedDocument,
+    paused:
+      invoiceEditOpen ||
+      deleteInvoiceOpen ||
+      voidInvoiceOpen ||
+      convertInvoiceOpen ||
+      createCreditNoteOpen ||
+      isConverting ||
+      isDownloading ||
+      isPrinting ||
+      isSendingEmail ||
+      freshExportPending,
+    failed: Boolean(data.order.reconciliationFailed || data.order.syncWarning),
+    revalidator,
+  });
   const [sidebarQuery, setSidebarQuery] = useState("");
   const [prefetchOrderHref, setPrefetchOrderHref] = useState<string | null>(
     null,
@@ -1788,6 +1826,19 @@ export default function SalesOrderDocumentPage() {
 
   const handlePrint = useCallback(async () => {
     if (isPrinting || isDownloading) return;
+    if (!isIssuedDocument && !freshSnapshotReadyRef.current) {
+      pendingFreshDocumentActionRef.current = "print";
+      freshRefreshStartedRef.current = revalidator.state !== "idle";
+      freshSnapshotRequestedAtRef.current = data.order.refreshedAt ?? null;
+      setFreshExportPending(true);
+      revalidator.revalidate();
+      return;
+    }
+    freshSnapshotReadyRef.current = false;
+    if (!isIssuedDocument && data.order.reconciliationFailed) {
+      shopify.toast.show(t("sync.unreconciled"), { isError: true });
+      return;
+    }
     const paper = paperRef.current;
     if (!paper) return;
 
@@ -1835,20 +1886,37 @@ export default function SalesOrderDocumentPage() {
   }, [
     data.order.id,
     data.order.name,
+    data.order.reconciliationFailed,
     data.settings,
     isDownloading,
     isCreditNote,
     isDraft,
     isInvoice,
+    isIssuedDocument,
     isPackingSlip,
     isReturn,
     isPrinting,
     previewOrder.documentNumber,
+    data.order.refreshedAt,
+    revalidator,
     t,
   ]);
 
   const handleDownload = useCallback(async () => {
     if (isDownloading || isPrinting) return;
+    if (!isIssuedDocument && !freshSnapshotReadyRef.current) {
+      pendingFreshDocumentActionRef.current = "download";
+      freshRefreshStartedRef.current = revalidator.state !== "idle";
+      freshSnapshotRequestedAtRef.current = data.order.refreshedAt ?? null;
+      setFreshExportPending(true);
+      revalidator.revalidate();
+      return;
+    }
+    freshSnapshotReadyRef.current = false;
+    if (!isIssuedDocument && data.order.reconciliationFailed) {
+      shopify.toast.show(t("sync.unreconciled"), { isError: true });
+      return;
+    }
     const paper = paperRef.current;
     if (!paper) return;
 
@@ -1915,15 +1983,19 @@ export default function SalesOrderDocumentPage() {
   }, [
     data.order.id,
     data.order.name,
+    data.order.reconciliationFailed,
     data.settings,
     isDownloading,
     isCreditNote,
     isDraft,
     isInvoice,
+    isIssuedDocument,
     isPackingSlip,
     isReturn,
     isPrinting,
     previewOrder.documentNumber,
+    data.order.refreshedAt,
+    revalidator,
     t,
   ]);
 
@@ -1942,6 +2014,19 @@ export default function SalesOrderDocumentPage() {
       return;
     }
     if (isSendingEmail) return;
+    if (!isIssuedDocument && !freshSnapshotReadyRef.current) {
+      pendingFreshDocumentActionRef.current = "send";
+      freshRefreshStartedRef.current = revalidator.state !== "idle";
+      freshSnapshotRequestedAtRef.current = data.order.refreshedAt ?? null;
+      setFreshExportPending(true);
+      revalidator.revalidate();
+      return;
+    }
+    freshSnapshotReadyRef.current = false;
+    if (!isIssuedDocument && data.order.reconciliationFailed) {
+      shopify.toast.show(t("sync.unreconciled"), { isError: true });
+      return;
+    }
 
     const documentKind = isCreditNote
       ? "credit-note"
@@ -2036,9 +2121,49 @@ export default function SalesOrderDocumentPage() {
     isInvoice,
     isPackingSlip,
     isReturn,
+    isIssuedDocument,
     isSendingEmail,
     previewOrder.documentNumber,
+    revalidator,
     sendFetcher,
+    t,
+  ]);
+
+  useEffect(() => {
+    if (!pendingFreshDocumentActionRef.current) return;
+    if (revalidator.state !== "idle") {
+      freshRefreshStartedRef.current = true;
+      return;
+    }
+    const snapshotChanged =
+      (data.order.refreshedAt ?? null) !== freshSnapshotRequestedAtRef.current;
+    if (!snapshotChanged) {
+      if (!freshRefreshStartedRef.current) return;
+      pendingFreshDocumentActionRef.current = null;
+      freshRefreshStartedRef.current = false;
+      freshSnapshotRequestedAtRef.current = null;
+      setFreshExportPending(false);
+      freshSnapshotReadyRef.current = false;
+      if (typeof shopify !== "undefined" && shopify.toast) {
+        shopify.toast.show(t("sync.failed"), { isError: true });
+      }
+      return;
+    }
+    const action = pendingFreshDocumentActionRef.current;
+    pendingFreshDocumentActionRef.current = null;
+    freshRefreshStartedRef.current = false;
+    freshSnapshotRequestedAtRef.current = null;
+    setFreshExportPending(false);
+    freshSnapshotReadyRef.current = true;
+    if (action === "print") void handlePrint();
+    else if (action === "download") void handleDownload();
+    else void handleSend();
+  }, [
+    handleDownload,
+    handlePrint,
+    handleSend,
+    revalidator.state,
+    data.order.refreshedAt,
     t,
   ]);
 
@@ -2602,7 +2727,7 @@ export default function SalesOrderDocumentPage() {
         }
         onClick={handleReload}
       >
-        {t("list.reload")}
+        {isIssuedDocument ? t("list.reload") : t("sync.refreshFromShopify")}
       </s-button>
       {!isPackingSlip && !isReturn ? (
         <s-button
@@ -2722,6 +2847,34 @@ export default function SalesOrderDocumentPage() {
         >
           {t("common.delete")}
         </s-button>
+      ) : null}
+
+      {!isIssuedDocument ? (
+        <div className="no-print" role="status" aria-live="polite">
+          {revalidator.state !== "idle" ? (
+            <p>{t("sync.refreshing")}</p>
+          ) : data.order.reconciliationFailed || data.order.syncWarning ? (
+            <p>
+              {t("sync.failed")}{" "}
+              {data.order.syncWarning || t("sync.unreconciled")}{" "}
+              <button type="button" onClick={handleReload}>
+                {t("sync.retry")}
+              </button>
+            </p>
+          ) : (
+            <p>
+              {data.order.refreshedAt
+                ? `${t("sync.synced")} · ${t("sync.lastRefreshed").replace(
+                    "{time}",
+                    new Date(data.order.refreshedAt).toLocaleString(language),
+                  )}`
+                : t("sync.failed")}
+              {data.order.syncLimitation
+                ? ` · ${t("sync.limitation")}`
+                : ""}
+            </p>
+          )}
+        </div>
       ) : null}
 
       <div ref={documentPageRef} className="sales-order-document-page">

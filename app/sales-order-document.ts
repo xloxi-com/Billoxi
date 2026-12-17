@@ -592,6 +592,10 @@ export type SalesOrderDocumentData = {
     taxPercentage: string;
     /** Total tax allocated to the line. */
     taxAmount: string;
+    /** Current Sales Order line discount could not be established. */
+    discountUnknown?: boolean;
+    /** Current Sales Order line tax could not be established. */
+    taxUnknown?: boolean;
     amount: string;
     sku: string;
     /** Variant barcode (ISBN, UPC, GTIN, etc.). */
@@ -622,6 +626,17 @@ export type SalesOrderDocumentData = {
   isStorePickup?: boolean;
   /** Checkout shipping / delivery option name (shipping line or fulfillment method). */
   deliveryMethodName?: string;
+  /**
+   * Set when current Sales Order totals cannot be reconciled to Shopify.
+   * Historical issued documents leave this unset.
+   */
+  syncWarning?: string;
+  /** Non-blocking current Sales Order limitation, such as unknown line discounts. */
+  syncLimitation?: string;
+  /** True when the displayed current Sales Order breakdown does not reconcile. */
+  reconciliationFailed?: boolean;
+  /** ISO timestamp of the last successful Shopify current-order read. */
+  refreshedAt?: string;
 };
 
 /** Bump when premium presets get new per-template colors / look. */
@@ -3998,13 +4013,14 @@ export function paperMarginMm(margins: {
 
 function parseLineQuantity(quantity: string) {
   const qty = parseAmountNumber(quantity);
-  return Number.isFinite(qty) && qty > 0 ? qty : 1;
+  return Number.isFinite(qty) && qty > 0 ? qty : 0;
 }
 
 /**
- * When Show Compare Price is on and the line has a discount, show the
- * discounted unit price with the pre-discount unit struck through.
- * No discount → never show compare/strikethrough price.
+ * When Show Compare Price is on and the line has a genuine commercial
+ * discount, show the discounted unit price with the pre-discount unit
+ * struck through. Quantity decreases, refunds, and tax differences are
+ * not treated as discounts. Line amount stays authoritative.
  */
 export function resolveDisplayedUnitPrice(
   item: {
@@ -4013,18 +4029,37 @@ export function resolveDisplayedUnitPrice(
     discount: string;
     amount: string;
     compareAtPrice?: string;
+    discountUnknown?: boolean;
   },
   showComparePrice: boolean,
 ): { rate: string; compareAtPrice: string } {
+  if (item.discountUnknown) {
+    return {
+      rate: formatAmountDisplay(item.rate || 0),
+      compareAtPrice: "",
+    };
+  }
   const storedUnit = parseAmountNumber(item.rate);
   const discount = parseAmountNumber(item.discount);
   const lineAmount = parseAmountNumber(item.amount);
   const qty = parseLineQuantity(item.quantity);
   const netUnit =
-    Number.isFinite(lineAmount) && lineAmount >= 0
+    qty > 0 && Number.isFinite(lineAmount) && lineAmount >= 0
       ? lineAmount / qty
       : storedUnit;
-  const hasLineDiscount = Number.isFinite(discount) && discount > 0.0001;
+  const grossFromRate =
+    qty > 0 && Number.isFinite(storedUnit) ? storedUnit * qty : Number.NaN;
+  const amountMatchesGross =
+    Number.isFinite(grossFromRate) &&
+    Number.isFinite(lineAmount) &&
+    Math.abs(grossFromRate - lineAmount) <= 0.009;
+  const hasLineDiscount =
+    Number.isFinite(discount) &&
+    discount > 0.0001 &&
+    !amountMatchesGross &&
+    Number.isFinite(netUnit) &&
+    Number.isFinite(storedUnit) &&
+    storedUnit > netUnit + 0.0001;
 
   if (!showComparePrice || !hasLineDiscount) {
     return {
@@ -4033,15 +4068,12 @@ export function resolveDisplayedUnitPrice(
     };
   }
 
-  // Prefer stored original unit; otherwise reconstruct from net + discount.
-  const rateIsOriginal =
-    Number.isFinite(storedUnit) && storedUnit > netUnit + 0.0001;
-  const displayRateNum = rateIsOriginal ? netUnit : storedUnit;
-  const originalUnit = rateIsOriginal
+  const displayRateNum = Number.isFinite(netUnit) ? netUnit : storedUnit;
+  const originalUnit = Number.isFinite(storedUnit)
     ? storedUnit
-    : Number.isFinite(storedUnit)
-      ? storedUnit + discount / qty
-      : displayRateNum + discount / qty;
+    : Number.isFinite(displayRateNum)
+      ? displayRateNum + discount / qty
+      : displayRateNum;
   const compare =
     Number.isFinite(originalUnit) && originalUnit > displayRateNum + 0.0001
       ? formatAmountDisplay(originalUnit)

@@ -2,6 +2,7 @@ import type { ActionFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
 import { assertValidShopifyWebhookHmac } from "../webhook-hmac.server";
 import { ensureReturnFromShopifyEvent } from "../shopify-returns.server";
+import { invalidateCurrentOrderViews } from "../webhook-order-invalidation.server";
 
 /**
  * When a return is requested in Shopify Admin / customer portal,
@@ -15,6 +16,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   try {
     const result = await ensureReturnFromShopifyEvent(shop, admin, payload);
+    if (result.orderGid) {
+      invalidateCurrentOrderViews(shop, result.orderGid);
+    }
     if (result.created) {
       console.log(
         `returns/request: return document → ${result.orderGid}`,

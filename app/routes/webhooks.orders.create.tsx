@@ -8,7 +8,7 @@ import {
   loadNumberSeriesEntryForShop,
   loadSelectedTemplateForShop,
 } from "../shop-settings.server";
-import { invalidateSalesOrdersCache } from "../sales-orders.server";
+import { invalidateCurrentOrderViews } from "../webhook-order-invalidation.server";
 
 function orderGidFromCreatePayload(payload: unknown): string | null {
   if (!payload || typeof payload !== "object") return null;
@@ -78,7 +78,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       );
     }
 
-    invalidateSalesOrdersCache(shop);
+    invalidateCurrentOrderViews(shop, orderGid);
   } catch (error) {
     console.error("orders/create: assign number failed", {
       shop,
@@ -86,7 +86,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       error,
     });
     // Still bust cache so the list can pick up the order; number may assign on next list load.
-    invalidateSalesOrdersCache(shop);
+    invalidateCurrentOrderViews(shop, orderGid);
     throw error;
   }
 

@@ -6,6 +6,7 @@ import {
   orderGidFromWebhookPayload,
   resolveRefundTrigger,
 } from "../auto-credit-note.server";
+import { invalidateCurrentOrderViews } from "../webhook-order-invalidation.server";
 
 /**
  * When a refund is created and Advanced Credit Notes auto-refund flags are on,
@@ -22,6 +23,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     console.warn("refunds/create: missing order id", { shop });
     return new Response();
   }
+  invalidateCurrentOrderViews(shop, orderGid);
 
   const trigger = await resolveRefundTrigger(
     shop,

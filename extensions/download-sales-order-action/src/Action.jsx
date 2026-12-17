@@ -26,7 +26,6 @@ function Extension() {
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
   const [readyUrl, setReadyUrl] = useState("");
-  const [token, setToken] = useState("");
   const prepRef = useRef(null);
 
   useEffect(() => {
@@ -66,7 +65,6 @@ function Extension() {
 
       const url = withHttpsDownloadUrl(payload.downloadUrl, idToken);
       if (!cancelled) {
-        setToken(idToken);
         setReadyUrl(url);
         setChecking(false);
       }
@@ -96,15 +94,38 @@ function Extension() {
     const timer = window.setTimeout(() => ac.abort(), FETCH_TIMEOUT_MS);
 
     try {
-      let prep = { url: readyUrl, token };
-      if ((!prep.url || !prep.token) && prepRef.current) {
-        const loaded = await prepRef.current;
-        if (!loaded) throw new Error("Download failed");
-        prep = loaded;
-      }
-      if (!prep.url || !prep.token) throw new Error("Download URL missing");
+      const orderGid = data?.selected?.[0]?.id;
+      if (!orderGid) throw new Error("No order selected");
+      const orderId = String(orderGid).split("/").pop();
+      if (!orderId) throw new Error("Invalid order id");
 
-      open(prep.url, "_blank", "noopener,noreferrer");
+      const idToken = await auth.idToken();
+      if (!idToken) throw new Error("Could not authenticate with Shopify");
+
+      const qs = new URLSearchParams({
+        orderId,
+        document: DOCUMENT_KIND,
+      });
+      const res = await fetch(`/extension-document-pdf?${qs}`, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          Accept: "application/json",
+        },
+        signal: ac.signal,
+      });
+      let payload = null;
+      try {
+        payload = await res.json();
+      } catch {
+        // ignore
+      }
+      if (!res.ok || !payload?.ok || !payload?.downloadUrl) {
+        throw new Error(payload?.error || `Download failed (${res.status})`);
+      }
+
+      const url = withHttpsDownloadUrl(payload.downloadUrl, idToken);
+      open(url, "_blank", "noopener,noreferrer");
       setSaved(true);
     } catch (err) {
       const message =

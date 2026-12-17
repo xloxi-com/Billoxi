@@ -2,7 +2,7 @@ import type { ActionFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
 import { assertValidShopifyWebhookHmac } from "../webhook-hmac.server";
 import { markOrderInvoiced } from "../order-invoice-status.server";
-import { invalidateSalesOrdersCache } from "../sales-orders.server";
+import { invalidateCurrentOrderViews } from "../webhook-order-invalidation.server";
 import { loadInvoiceSettingsForShop } from "../shop-settings.server";
 import { shopHasCapability } from "../plan-access.server";
 
@@ -42,6 +42,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     console.warn("orders/paid: missing order id", { shop });
     return new Response();
   }
+  invalidateCurrentOrderViews(shop, orderGid);
 
   try {
     if (!(await shopHasCapability(shop, "autoInvoice"))) {
@@ -56,7 +57,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
 
     const documentNumber = await markOrderInvoiced(shop, orderGid);
-    invalidateSalesOrdersCache(shop);
+    invalidateCurrentOrderViews(shop, orderGid);
     console.log(
       `orders/paid: auto-invoiced ${orderGid} → ${documentNumber || "(existing)"}`,
     );

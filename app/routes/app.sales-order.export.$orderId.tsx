@@ -479,7 +479,11 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   );
 
   const [order, template, documentNumbers, soDetails] = await Promise.all([
-    fetchSalesOrderDocument(admin, orderGid, { shop: session.shop }),
+    fetchSalesOrderDocument(admin, orderGid, {
+      shop: session.shop,
+      bypassCache: true,
+      dataPolicy: "current-sales-order",
+    }),
     loadSalesOrderTemplateSettings(session.shop, templateId, admin),
     getSalesOrderDocumentNumbersByOrderGids(session.shop, templateId, [
       orderGid,
@@ -489,6 +493,16 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
   if (!order) {
     return Response.json({ ok: false, error: "Order not found" }, { status: 404 });
+  }
+  if (order.reconciliationFailed) {
+    return Response.json(
+      {
+        ok: false,
+        error:
+          "Sales Order totals do not reconcile with Shopify. Refresh from Shopify and retry.",
+      },
+      { status: 409 },
+    );
   }
 
   const documentNumber = documentNumbers.get(order.id) ?? order.name;

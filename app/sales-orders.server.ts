@@ -475,10 +475,9 @@ async function loadOrdersByGids(
         variables: { ids: chunk },
       });
       const result = (await response.json()) as OrdersByIdsResponse;
-      if (result.errors?.length && !result.data?.nodes) {
+      if (result.errors?.length) {
         throw new Response(
-          result.errors.map((error) => error.message).join(", ") ||
-            "Shopify orders could not be loaded.",
+          "Shopify orders could not be loaded.",
           { status: 502 },
         );
       }
@@ -554,8 +553,10 @@ function sortRawOrders(
   extras?: {
     documentNumberByGid?: Map<string, string>;
     referenceByGid?: Map<string, string>;
+    useCurrentTotal?: boolean;
   },
 ): RawSalesOrder[] {
+  const useCurrentTotal = extras?.useCurrentTotal === true;
   const sorted = [...orders];
   const reverse = SORT_OPTIONS[sortSelected].reverse;
   const dir = reverse ? -1 : 1;
@@ -590,21 +591,15 @@ function sortRawOrders(
       case "total asc":
       case "total desc": {
         const aTotal =
-          Number(
-            (a.totalPriceSet?.shopMoney ?? a.currentTotalPriceSet.shopMoney)
-              .amount,
-          ) || 0;
+          Number(orderListTotalMoney(a, useCurrentTotal).amount) || 0;
         const bTotal =
-          Number(
-            (b.totalPriceSet?.shopMoney ?? b.currentTotalPriceSet.shopMoney)
-              .amount,
-          ) || 0;
+          Number(orderListTotalMoney(b, useCurrentTotal).amount) || 0;
         return (aTotal - bTotal) * dir;
       }
       case "balance asc":
       case "balance desc": {
-        const aBal = Number(resolveBalanceDue(a).amount) || 0;
-        const bBal = Number(resolveBalanceDue(b).amount) || 0;
+        const aBal = Number(resolveBalanceDue(a, useCurrentTotal).amount) || 0;
+        const bBal = Number(resolveBalanceDue(b, useCurrentTotal).amount) || 0;
         return (aBal - bBal) * dir;
       }
       case "date asc":
@@ -865,14 +860,27 @@ function resolveCompany(order: RawSalesOrder) {
   return "—";
 }
 
-function resolveBalanceDue(order: RawSalesOrder): Money {
-  const listTotalMoney =
-    order.totalPriceSet?.shopMoney ?? order.currentTotalPriceSet.shopMoney;
+function resolveBalanceDue(
+  order: RawSalesOrder,
+  useCurrentTotal = false,
+): Money {
+  const listTotalMoney = orderListTotalMoney(order, useCurrentTotal);
   const currencyCode = listTotalMoney.currencyCode || "USD";
-  const total = Number(listTotalMoney.amount) || 0;
+  const total = Number(listTotalMoney.amount);
   const outstandingRaw = order.totalOutstandingSet?.shopMoney?.amount;
   const receivedRaw = order.totalReceivedSet?.shopMoney?.amount;
   const status = (order.displayFinancialStatus || "").toUpperCase();
+
+  if (useCurrentTotal) {
+    if (outstandingRaw == null || outstandingRaw === "") {
+      throw new Error("Missing required current money field: totalOutstandingSet");
+    }
+    return {
+      amount: outstandingRaw,
+      currencyCode:
+        order.totalOutstandingSet?.shopMoney?.currencyCode || currencyCode,
+    };
+  }
 
   if (status === "PAID" || status === "VOIDED" || status === "REFUNDED") {
     return { amount: "0", currencyCode };
@@ -889,12 +897,24 @@ function resolveBalanceDue(order: RawSalesOrder): Money {
     }
   }
 
-  const received = Number(receivedRaw) || 0;
-  const balance = Math.max(0, Math.round((total - received) * 100) / 100);
+  const received = Number(receivedRaw);
+  const safeTotal = Number.isFinite(total) ? total : 0;
+  const safeReceived = Number.isFinite(received) ? received : 0;
+  const balance = Math.max(0, Math.round((safeTotal - safeReceived) * 100) / 100);
   return { amount: balance.toFixed(2), currencyCode };
 }
 
-function orderListTotalMoney(order: RawSalesOrder): Money {
+function orderListTotalMoney(
+  order: RawSalesOrder,
+  useCurrentTotal = false,
+): Money {
+  if (useCurrentTotal) {
+    const current = order.currentTotalPriceSet?.shopMoney;
+    if (current && current.amount != null && current.amount !== "") {
+      return current;
+    }
+    throw new Error("Missing required current money field: currentTotalPriceSet");
+  }
   return order.totalPriceSet?.shopMoney ?? order.currentTotalPriceSet.shopMoney;
 }
 
@@ -924,6 +944,7 @@ function toRow(
   returnNumber = "",
   returnedAt: Date | null = null,
   invoiceVoided = false,
+  useCurrentTotal = false,
 ): SalesOrderRow {
   const payment = paymentBadge(order.displayFinancialStatus);
   const fulfillment = fulfillmentBadge(order.displayFulfillmentStatus);
@@ -949,7 +970,7 @@ function toRow(
     Number.isFinite(creditTotalAmount) &&
     creditTotalAmount > 0
       ? formatMoney(creditTotalMoney!)
-      : formatMoney(orderListTotalMoney(order));
+      : formatMoney(orderListTotalMoney(order, useCurrentTotal));
   return {
     id: order.id,
     name: order.name,
@@ -960,7 +981,7 @@ function toRow(
     customer: order.customer?.displayName || "Guest customer",
     email: order.email?.trim() || "",
     total: listTotal,
-    balanceDue: formatMoney(resolveBalanceDue(order)),
+    balanceDue: formatMoney(resolveBalanceDue(order, useCurrentTotal)),
     invoiced,
     packingSlip,
     packingSlipNumber: packingSlipNumber.trim(),
@@ -1108,6 +1129,8 @@ export async function loadSalesOrdersPage(
     listFilter?: "invoiced" | "credit-note" | "packing-slip" | "return" | "draft";
     /** Scope window — keep separate caches so re-auth to read_all_orders cannot reuse a 60-day list. */
     orderAccess?: "all" | "recent";
+    /** Sales Order lists use Shopify current totals. Issued document lists keep original totals. */
+    totalsPolicy?: "current" | "original";
   },
 ): Promise<SalesOrdersPage> {
   const sortConfig = SORT_OPTIONS[params.sortSelected];
@@ -1124,6 +1147,7 @@ export async function loadSalesOrdersPage(
   const isReturnView = options?.listFilter === "return";
   const isDraftView = options?.listFilter === "draft";
   const orderAccess = options?.orderAccess === "all" ? "all" : "recent";
+  const useCurrentTotal = options?.totalsPolicy === "current";
 
   const emptyPage = (): SalesOrdersPage => ({
     orders: [],
@@ -1171,10 +1195,13 @@ export async function loadSalesOrdersPage(
     params.creditNoteFilter,
     params.sortSelected,
     "company-b2b-billing-v1",
+    useCurrentTotal ? "totals-current" : "totals-original",
   ].join("|");
 
   const now = Date.now();
-  if (!params.bypassCache) {
+  // Current Sales Order lists must not keep outdated totals for 300 seconds.
+  // Worker isolates do not share this Map, so current lists stay network-fresh.
+  if (!params.bypassCache && !useCurrentTotal) {
     const cached = listCache.get(cacheKeyBase);
     if (cached && cached.expires > now) {
       // Heal "—" gaps in the background — never block a warm cache hit.
@@ -1599,6 +1626,7 @@ export async function loadSalesOrdersPage(
           returnNumber,
           retMeta?.convertedAt ?? null,
           Boolean(meta?.voidedAt),
+          useCurrentTotal,
         );
       }),
       pageInfo,
@@ -1699,8 +1727,10 @@ export async function loadSalesOrdersPage(
         forceDraft,
         forceReturn,
       );
-      listCache.set(cacheKeyBase, { expires: now + CACHE_TTL_MS, data });
-      pruneCache(now);
+      if (!useCurrentTotal) {
+        listCache.set(cacheKeyBase, { expires: now + CACHE_TTL_MS, data });
+        pruneCache(now);
+      }
       return data;
     }
 
@@ -1781,6 +1811,7 @@ export async function loadSalesOrdersPage(
     orders = sortRawOrders(orders, sortSelected, dateByGid, {
       documentNumberByGid,
       referenceByGid,
+      useCurrentTotal,
     });
     const { pageItems, pageInfo } = paginateItems(
       orders,
@@ -1796,8 +1827,10 @@ export async function loadSalesOrdersPage(
       forceDraft,
       forceReturn,
     );
-    listCache.set(cacheKeyBase, { expires: now + CACHE_TTL_MS, data });
-    pruneCache(now);
+    if (!useCurrentTotal) {
+      listCache.set(cacheKeyBase, { expires: now + CACHE_TTL_MS, data });
+      pruneCache(now);
+    }
     return data;
   };
 
@@ -1988,11 +2021,8 @@ export async function loadSalesOrdersPage(
       },
     });
     const noFilterResult = (await noFilterResponse.json()) as OrdersResponse;
-    if (!noFilterResult.data?.orders) {
-      const message =
-        noFilterResult.errors?.map((error) => error.message).join(", ") ||
-        "Shopify orders could not be loaded.";
-      throw new Response(message, { status: 502 });
+    if (!noFilterResult.data?.orders || noFilterResult.errors?.length) {
+      throw new Response("Shopify orders could not be loaded.", { status: 502 });
     }
     let filteredNodes = noFilterResult.data.orders.nodes;
     const exclude = (typedGids: string[], filter: DocumentFlagFilter) => {
@@ -2010,8 +2040,10 @@ export async function loadSalesOrdersPage(
       params.before,
     );
     const data = await buildPage(pageItems, pageInfo, false);
-    listCache.set(cacheKeyBase, { expires: now + CACHE_TTL_MS, data });
-    pruneCache(now);
+    if (!useCurrentTotal) {
+      listCache.set(cacheKeyBase, { expires: now + CACHE_TTL_MS, data });
+      pruneCache(now);
+    }
     void rememberSalesOrdersWatermark(admin, shop);
     return data;
   }
@@ -2046,11 +2078,8 @@ export async function loadSalesOrdersPage(
 
   const result = (await response.json()) as OrdersResponse;
 
-  if (!result.data?.orders) {
-    const message =
-      result.errors?.map((error) => error.message).join(", ") ||
-      "Shopify orders could not be loaded.";
-    throw new Response(message, { status: 502 });
+  if (!result.data?.orders || result.errors?.length) {
+    throw new Response("Shopify orders could not be loaded.", { status: 502 });
   }
 
   const data = await buildPage(
@@ -2058,8 +2087,10 @@ export async function loadSalesOrdersPage(
     result.data.orders.pageInfo,
     false,
   );
-  listCache.set(cacheKeyBase, { expires: now + CACHE_TTL_MS, data });
-  pruneCache(now);
+  if (!useCurrentTotal) {
+    listCache.set(cacheKeyBase, { expires: now + CACHE_TTL_MS, data });
+    pruneCache(now);
+  }
   void rememberSalesOrdersWatermark(admin, shop);
   return data;
 }

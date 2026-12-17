@@ -26,6 +26,16 @@ api_version = "2026-07"
   uri = "/webhooks/orders/create"
   topics = [ "orders/create" ]
 
+  # Order edits are deltas — invalidate current Sales Order views
+  [[webhooks.subscriptions]]
+  uri = "/webhooks/orders/edited"
+  topics = [ "orders/edited" ]
+
+  # Order updates (payments, refunds, shipping, notes) refresh current views
+  [[webhooks.subscriptions]]
+  uri = "/webhooks/orders/updated"
+  topics = [ "orders/updated" ]
+
   # Auto-convert sales order → invoice when Shopify marks the order paid
   [[webhooks.subscriptions]]
   uri = "/webhooks/orders/paid"
