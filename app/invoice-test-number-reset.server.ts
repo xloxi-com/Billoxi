@@ -73,6 +73,64 @@ function suggestedIsolatedPrefix(prefix: string): string {
   return base.toUpperCase().startsWith("TEST-") ? `${base}X` : `TEST-${base}`;
 }
 
+function developmentStoreAlternative(prefix: string): string {
+  const livePrefix = prefix || "INV-";
+  return `Use a separate Shopify development store with Billoxi installed and Invoice prefix ${livePrefix} starting at 000001. Do not reset protected production history on this shop. A temporary unused prefix such as ${suggestedIsolatedPrefix(livePrefix)} also keeps this shop's ${livePrefix} series protected.`;
+}
+
+type AdminGraphql = {
+  graphql: (
+    query: string,
+    options?: { variables?: Record<string, unknown> },
+  ) => Promise<Response>;
+};
+
+type ShopifyOrderEvidence = {
+  orderGid: string;
+  shopifyTestOrder: boolean | null;
+  protectedFinancialHistory: boolean;
+  missing: boolean;
+};
+
+const ORDER_TEST_EVIDENCE_QUERY = `#graphql
+  query BilloxiOrderTestEvidence($id: ID!) {
+    order(id: $id) {
+      id
+      test
+      displayFinancialStatus
+      totalReceivedSet { shopMoney { amount } }
+      totalRefundedSet { shopMoney { amount } }
+    }
+  }
+`;
+
+function moneyFromShopify(value: unknown): string {
+  const amount =
+    value && typeof value === "object" && "amount" in value
+      ? String((value as { amount?: unknown }).amount ?? "")
+      : "";
+  return amount || "0.00";
+}
+
+export function orderEvidenceFromShopifyOrder(order: {
+  test?: boolean | null;
+  displayFinancialStatus?: string | null;
+  totalReceivedSet?: { shopMoney?: { amount?: string | null } | null } | null;
+  totalRefundedSet?: { shopMoney?: { amount?: string | null } | null } | null;
+} | null): Omit<ShopifyOrderEvidence, "orderGid" | "missing"> {
+  if (!order) {
+    return { shopifyTestOrder: null, protectedFinancialHistory: false };
+  }
+  const shopifyTestOrder =
+    order.test === true ? true : order.test === false ? false : null;
+  const protectedFinancialHistory = snapshotHasProtectedFinancialHistory({
+    issuePaidAmount: moneyFromShopify(order.totalReceivedSet?.shopMoney),
+    issueRefundedAmount: moneyFromShopify(order.totalRefundedSet?.shopMoney),
+    issueFinancialStatus: order.displayFinancialStatus ?? null,
+  });
+  return { shopifyTestOrder, protectedFinancialHistory };
+}
+
 function isMissingRelationOrColumn(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
   return (
@@ -139,7 +197,7 @@ export async function evaluateInvoiceTestReset(
   const suggestedPrefix = suggestedIsolatedPrefix(series.prefix);
   const blocked = (
     reason: string,
-    alternative: string | null = `Use a separate unused prefix such as ${suggestedPrefix} for isolated testing. The live ${series.prefix || "INV-"} sequence stays protected.`,
+    alternative: string | null = developmentStoreAlternative(series.prefix),
   ): InvoiceTestResetEligibility => ({
     eligible: false,
     reason,
@@ -174,6 +232,7 @@ export async function evaluateInvoiceTestReset(
 
   let reservations: Array<{
     documentNumber: string;
+    orderGid: string | null;
     lifecycleStatus: string;
     shopifyTestOrder: boolean | null;
     protectedFinancialHistory: boolean | null;
@@ -182,7 +241,7 @@ export async function evaluateInvoiceTestReset(
   }> = [];
   try {
     reservations = await db.$queryRaw`
-      SELECT "documentNumber", "lifecycleStatus", "shopifyTestOrder",
+      SELECT "documentNumber", "orderGid", "lifecycleStatus", "shopifyTestOrder",
              "protectedFinancialHistory", unissued, generation
       FROM "DocumentNumberReservation"
       WHERE shop = ${shop}
@@ -192,7 +251,7 @@ export async function evaluateInvoiceTestReset(
   } catch (error) {
     if (!isMissingRelationOrColumn(error)) throw error;
     reservations = await db.$queryRaw`
-      SELECT "documentNumber", "lifecycleStatus",
+      SELECT "documentNumber", "orderGid", "lifecycleStatus",
              NULL::boolean AS "shopifyTestOrder",
              NULL::boolean AS "protectedFinancialHistory",
              NULL::boolean AS unissued,
@@ -214,6 +273,18 @@ export async function evaluateInvoiceTestReset(
     (row) => (row.generation ?? 1) === seriesState.generation,
   );
 
+  const verifiedTestOrderGids = new Set<string>();
+  const genuineOrderGids = new Set<string>();
+  for (const row of currentGenerationReservations) {
+    const orderGid = row.orderGid?.trim() || "";
+    if (row.shopifyTestOrder === true && orderGid) {
+      verifiedTestOrderGids.add(orderGid);
+    }
+    if (row.shopifyTestOrder === false && orderGid) {
+      genuineOrderGids.add(orderGid);
+    }
+  }
+
   for (const row of currentGenerationReservations) {
     if (row.protectedFinancialHistory === true) {
       return blocked(
@@ -232,12 +303,14 @@ export async function evaluateInvoiceTestReset(
       );
     }
     return blocked(
-      `Reset is blocked because ${row.documentNumber} has unknown historical test status.`,
+      `Reset is blocked because ${row.documentNumber} has unknown historical test status. Recover evidence from Shopify Admin, or use an isolated development store with ${series.prefix || "INV-"}000001.`,
     );
   }
 
-  const events = await db.$queryRaw<Array<{ documentNumber: string | null }>>`
-    SELECT DISTINCT "documentNumber"
+  const events = await db.$queryRaw<
+    Array<{ documentNumber: string | null; orderGid: string | null }>
+  >`
+    SELECT DISTINCT "documentNumber", "orderGid"
     FROM "DocumentEventLog"
     WHERE shop = ${shop}
       AND "documentKind" = 'invoice'
@@ -257,34 +330,45 @@ export async function evaluateInvoiceTestReset(
     if (!documentNumber) continue;
     if (series.prefix && !documentNumber.startsWith(series.prefix)) continue;
     if (series.suffix && !documentNumber.endsWith(series.suffix)) continue;
-    if (!verifiedNumbers.has(documentNumber)) {
-      if (seriesState.generation > 1) {
-        const resetRows = await db.$queryRaw<Array<{ createdAt: Date }>>`
-          SELECT "createdAt"
-          FROM "DocumentNumberResetEvent"
-          WHERE shop = ${shop}
-            AND "documentType" = 'invoice'
-            AND "seriesKey" = ${seriesKey}
-          ORDER BY "createdAt" DESC
-          LIMIT 1
-        `;
-        const resetAt = resetRows[0]?.createdAt;
-        if (resetAt) {
-          const recent = await db.$queryRaw<Array<{ n: number }>>`
-            SELECT COUNT(*)::int AS n
-            FROM "DocumentEventLog"
-            WHERE shop = ${shop}
-              AND "documentKind" = 'invoice'
-              AND "documentNumber" = ${documentNumber}
-              AND "createdAt" >= ${resetAt}
-          `;
-          if ((recent[0]?.n ?? 0) === 0) continue;
-        }
-      }
+    if (verifiedNumbers.has(documentNumber)) continue;
+
+    const orderGid = event.orderGid?.trim() || "";
+    if (orderGid && genuineOrderGids.has(orderGid)) {
       return blocked(
-        `Reset is blocked because historical invoice ${documentNumber} has unknown test status.`,
+        `Reset is blocked because historical invoice ${documentNumber} belongs to a genuine Shopify order.`,
       );
     }
+    if (orderGid && verifiedTestOrderGids.has(orderGid)) {
+      // Same Shopify order already verified as test via reservation evidence.
+      continue;
+    }
+
+    if (seriesState.generation > 1) {
+      const resetRows = await db.$queryRaw<Array<{ createdAt: Date }>>`
+        SELECT "createdAt"
+        FROM "DocumentNumberResetEvent"
+        WHERE shop = ${shop}
+          AND "documentType" = 'invoice'
+          AND "seriesKey" = ${seriesKey}
+        ORDER BY "createdAt" DESC
+        LIMIT 1
+      `;
+      const resetAt = resetRows[0]?.createdAt;
+      if (resetAt) {
+        const recent = await db.$queryRaw<Array<{ n: number }>>`
+          SELECT COUNT(*)::int AS n
+          FROM "DocumentEventLog"
+          WHERE shop = ${shop}
+            AND "documentKind" = 'invoice'
+            AND "documentNumber" = ${documentNumber}
+            AND "createdAt" >= ${resetAt}
+        `;
+        if ((recent[0]?.n ?? 0) === 0) continue;
+      }
+    }
+    return blocked(
+      `Reset is blocked because historical invoice ${documentNumber} has unknown test status. Recover evidence from Shopify Admin, or use an isolated development store with ${series.prefix || "INV-"}000001.`,
+    );
   }
 
   if (
@@ -330,6 +414,224 @@ export async function evaluateInvoiceTestReset(
     suggestedPrefix,
     alternative: null,
   };
+}
+
+export type InvoiceTestEvidenceRecoveryResult = {
+  scannedReservations: number;
+  updatedReservations: number;
+  missingOrders: string[];
+  blockedByProtectedHistory: string[];
+  verifiedTestNumbers: string[];
+  genuineNumbers: string[];
+  stillUnknown: string[];
+  invoiceTestReset: InvoiceTestResetEligibility;
+};
+
+/**
+ * Fill null reservation evidence from authenticated Shopify Admin Order fields only.
+ * Never removes reservations, never overwrites known true/false, never resets numbering.
+ */
+export async function recoverInvoiceTestEvidenceFromShopify(
+  shop: string,
+  admin: AdminGraphql,
+  db: QueryClient = prisma,
+): Promise<InvoiceTestEvidenceRecoveryResult> {
+  const series = (await loadNumberSeriesForShop(shop)).invoice;
+  const seriesKey = seriesKeyFromEntry(series);
+  let reservations: Array<{
+    id: string;
+    documentNumber: string;
+    orderGid: string | null;
+    shopifyTestOrder: boolean | null;
+    protectedFinancialHistory: boolean | null;
+  }> = [];
+  try {
+    reservations = await db.$queryRaw`
+      SELECT id, "documentNumber", "orderGid", "shopifyTestOrder",
+             "protectedFinancialHistory"
+      FROM "DocumentNumberReservation"
+      WHERE shop = ${shop}
+        AND "documentType" = 'invoice'
+        AND "seriesKey" = ${seriesKey}
+    `;
+  } catch (error) {
+    if (!isMissingRelationOrColumn(error)) throw error;
+    return {
+      scannedReservations: 0,
+      updatedReservations: 0,
+      missingOrders: [],
+      blockedByProtectedHistory: [],
+      verifiedTestNumbers: [],
+      genuineNumbers: [],
+      stillUnknown: [],
+      invoiceTestReset: await evaluateInvoiceTestReset(shop, db),
+    };
+  }
+
+  const orderCache = new Map<string, ShopifyOrderEvidence>();
+  let updatedReservations = 0;
+  const missingOrders: string[] = [];
+
+  for (const row of reservations) {
+    const orderGid = row.orderGid?.trim() || "";
+    if (!orderGid) continue;
+    if (
+      row.shopifyTestOrder != null &&
+      row.protectedFinancialHistory != null
+    ) {
+      continue;
+    }
+
+    let evidence = orderCache.get(orderGid);
+    if (!evidence) {
+      try {
+        const response = await admin.graphql(ORDER_TEST_EVIDENCE_QUERY, {
+          variables: { id: orderGid },
+        });
+        const json = (await response.json()) as {
+          data?: { order?: Parameters<typeof orderEvidenceFromShopifyOrder>[0] };
+          errors?: Array<{ message?: string }>;
+        };
+        if (json.errors?.length) {
+          evidence = {
+            orderGid,
+            shopifyTestOrder: null,
+            protectedFinancialHistory: false,
+            missing: true,
+          };
+        } else if (!json.data?.order) {
+          evidence = {
+            orderGid,
+            shopifyTestOrder: null,
+            protectedFinancialHistory: false,
+            missing: true,
+          };
+        } else {
+          const parsed = orderEvidenceFromShopifyOrder(json.data.order);
+          evidence = { orderGid, missing: false, ...parsed };
+        }
+      } catch {
+        evidence = {
+          orderGid,
+          shopifyTestOrder: null,
+          protectedFinancialHistory: false,
+          missing: true,
+        };
+      }
+      orderCache.set(orderGid, evidence);
+      if (evidence.missing) missingOrders.push(orderGid);
+    }
+
+    const nextTest =
+      row.shopifyTestOrder != null
+        ? row.shopifyTestOrder
+        : evidence.shopifyTestOrder;
+    const nextProtected =
+      row.protectedFinancialHistory != null
+        ? row.protectedFinancialHistory
+        : evidence.protectedFinancialHistory;
+
+    if (
+      nextTest === row.shopifyTestOrder &&
+      nextProtected === row.protectedFinancialHistory
+    ) {
+      continue;
+    }
+
+    await db.$executeRaw`
+      UPDATE "DocumentNumberReservation"
+      SET
+        "shopifyTestOrder" = ${nextTest},
+        "protectedFinancialHistory" = ${nextProtected}
+      WHERE id = ${row.id}
+        AND shop = ${shop}
+        AND "documentType" = 'invoice'
+    `;
+    updatedReservations += 1;
+    row.shopifyTestOrder = nextTest;
+    row.protectedFinancialHistory = nextProtected;
+  }
+
+  const invoiceTestReset = await evaluateInvoiceTestReset(shop, db);
+  const blockedByProtectedHistory = reservations
+    .filter((row) => row.protectedFinancialHistory === true)
+    .map((row) => row.documentNumber);
+  const verifiedTestNumbers = reservations
+    .filter((row) => row.shopifyTestOrder === true)
+    .map((row) => row.documentNumber);
+  const genuineNumbers = reservations
+    .filter((row) => row.shopifyTestOrder === false)
+    .map((row) => row.documentNumber);
+  const stillUnknown = reservations
+    .filter(
+      (row) =>
+        row.shopifyTestOrder == null &&
+        row.protectedFinancialHistory !== true,
+    )
+    .map((row) => row.documentNumber);
+
+  return {
+    scannedReservations: reservations.length,
+    updatedReservations,
+    missingOrders: [...new Set(missingOrders)],
+    blockedByProtectedHistory,
+    verifiedTestNumbers,
+    genuineNumbers,
+    stillUnknown,
+    invoiceTestReset,
+  };
+}
+
+/**
+ * Apply trusted financial-snapshot evidence onto null reservation fields only.
+ * Used by tests and authenticated recovery paths — never invents Order.test.
+ */
+export async function applyTrustedSnapshotEvidenceToReservations(
+  shop: string,
+  snapshotsByDocumentNumber: Record<
+    string,
+    Record<string, unknown> | null | undefined
+  >,
+  db: QueryClient = prisma,
+): Promise<number> {
+  let updated = 0;
+  for (const [documentNumber, snapshot] of Object.entries(
+    snapshotsByDocumentNumber,
+  )) {
+    if (!snapshot) continue;
+    const shopifyTestOrder =
+      snapshot.shopifyTestOrder === true
+        ? true
+        : snapshot.shopifyTestOrder === false
+          ? false
+          : null;
+    const protectedFinancialHistory =
+      snapshotHasProtectedFinancialHistory(snapshot);
+    if (shopifyTestOrder == null && !protectedFinancialHistory) continue;
+    try {
+      const result = await db.$executeRaw`
+        UPDATE "DocumentNumberReservation"
+        SET
+          "shopifyTestOrder" = COALESCE("shopifyTestOrder", ${shopifyTestOrder}),
+          "protectedFinancialHistory" = COALESCE(
+            "protectedFinancialHistory",
+            ${protectedFinancialHistory}
+          )
+        WHERE shop = ${shop}
+          AND "documentType" = 'invoice'
+          AND "documentNumber" = ${documentNumber}
+          AND (
+            "shopifyTestOrder" IS NULL
+            OR "protectedFinancialHistory" IS NULL
+          )
+      `;
+      void result;
+      updated += 1;
+    } catch (error) {
+      if (!isMissingRelationOrColumn(error)) throw error;
+    }
+  }
+  return updated;
 }
 
 export async function resetVerifiedTestInvoiceNumbering(

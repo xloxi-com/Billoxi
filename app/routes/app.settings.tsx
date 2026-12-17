@@ -102,6 +102,7 @@ import {
 import {
   evaluateInvoiceTestReset,
   invoiceResetFailedClosed,
+  recoverInvoiceTestEvidenceFromShopify,
   resetVerifiedTestInvoiceNumbering,
 } from "../invoice-test-number-reset.server";
 import { DOCUMENT_NUMBER_TYPES, seriesKeyFromEntry } from "../transaction-number";
@@ -878,6 +879,35 @@ export async function action({ request }: ActionFunctionArgs) {
       section: "email-templates" as const,
       emailTemplates: saved,
     };
+  }
+
+  if (intent === "recover-invoice-test-evidence") {
+    try {
+      const recovery = await recoverInvoiceTestEvidenceFromShopify(
+        session.shop,
+        admin,
+      );
+      return {
+        saved: true,
+        section: "number-series" as const,
+        evidenceRecovered: true,
+        recovery,
+        invoiceTestReset: recovery.invoiceTestReset,
+        numberSeries: await loadNumberSeriesForShop(session.shop),
+      };
+    } catch (error) {
+      return Response.json(
+        {
+          saved: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Could not recover invoice test evidence from Shopify.",
+          invoiceTestReset: await evaluateInvoiceTestReset(session.shop),
+        },
+        { status: 400 },
+      );
+    }
   }
 
   if (intent === "reset-test-numbering") {
@@ -1711,6 +1741,10 @@ export default function SettingsPage() {
                     "reset" in fetcher.data &&
                     fetcher.data.reset
                   ? "Test numbering reset"
+                : fetcher.data.section === "number-series" &&
+                    "evidenceRecovered" in fetcher.data &&
+                    fetcher.data.evidenceRecovered
+                  ? settingsT(language, "set.recoverTestEvidenceDone")
                 : fetcher.data.section === "number-series"
                   ? "Transaction numbers saved"
                   : fetcher.data.section === "store-details" &&
@@ -3410,7 +3444,37 @@ export default function SettingsPage() {
                                 </p>
                               </Banner>
                             ) : null}
-                            <InlineStack>
+                            {!invoiceTestReset.eligible ? (
+                              <Text as="p" tone="subdued">
+                                {settingsT(
+                                  language,
+                                  "set.recoverTestEvidenceHelp",
+                                )}
+                              </Text>
+                            ) : null}
+                            <InlineStack gap="300">
+                              {!invoiceTestReset.eligible ? (
+                                <Button
+                                  disabled={
+                                    isNumberSeriesDirty ||
+                                    isSaving ||
+                                    isPeekingSeries
+                                  }
+                                  onClick={() => {
+                                    fetcher.submit(
+                                      {
+                                        intent: "recover-invoice-test-evidence",
+                                      },
+                                      { method: "post" },
+                                    );
+                                  }}
+                                >
+                                  {settingsT(
+                                    language,
+                                    "set.recoverTestEvidence",
+                                  )}
+                                </Button>
+                              ) : null}
                               <Button
                                 tone="critical"
                                 disabled={

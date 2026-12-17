@@ -17,6 +17,9 @@ describe("invoice test numbering reset UI and guards", () => {
     );
     assert.match(reset, /shopifyTestOrder === true/);
     assert.match(reset, /unknown historical test status/);
+    assert.match(reset, /recoverInvoiceTestEvidenceFromShopify/);
+    assert.match(reset, /development store/i);
+    assert.match(settings, /recover-invoice-test-evidence/);
     assert.doesNotMatch(reset, /spoofedTestConfirmation === true/);
   });
 });
