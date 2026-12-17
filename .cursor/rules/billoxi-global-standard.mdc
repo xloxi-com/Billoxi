@@ -1,0 +1,43 @@
+---
+description: Billoxi global multi-merchant development standard (EU/international)
+alwaysApply: true
+---
+
+# Billoxi — global development standard
+
+Billoxi is a **global** Shopify invoicing app for European and international merchants — not Netherlands-specific.
+
+## Product & compliance
+
+- Never hardcode Netherlands-only (or any single-country) rules into the global engine.
+- Country-specific invoice/tax/retention/compliance must be data-driven or jurisdiction-scoped, verified against **current official documentation**.
+- Do not claim universal legal compliance without jurisdiction-specific verification.
+- Support multiple currencies and languages; locale-aware dates, numbers, and formatting.
+- Protect official financial document history; apply retention rules per applicable jurisdiction.
+
+## Multi-tenant isolation
+
+- Merchant settings, templates, customization, and transaction numbering are **independent per shop**.
+- Strict multi-tenant data isolation (shop-scoped queries, no cross-shop leakage).
+- Numbering: customizable prefixes, padding, and sequences per merchant/document type — no shared global counter logic that couples shops.
+
+## Architecture
+
+- Keep the architecture lightweight and scalable; avoid unnecessary DB round-trips and complexity.
+- Preserve backward compatibility and existing templates/customization unless the change explicitly requires otherwise.
+- Keep Vercel and Supabase unchanged unless the owner explicitly requests a migration.
+- Verify desktop and mobile Shopify embedded UI; prefer actual automated tests and PostgreSQL-backed tests over speculation.
+
+## One-time / merchant-specific ops
+
+- Store-specific operations (e.g. Shopravi invoice sequence init) belong in **audited one-off scripts**, not the general application engine.
+- Never introduce merchant-specific hardcoded logic (`shopravi-nl`, special prefixes, etc.) into shared numbering, settings, or document generation code.
+- One-off ops must not change global numbering rules, other merchants, templates, or app-wide settings.
+
+```ts
+// ❌ BAD — shop-specific branch in the engine
+if (shop === "shopravi-nl.myshopify.com") nextSeq = 1;
+
+// ✅ GOOD — engine uses that shop's settings/high-water only;
+// one-off init lives in scripts/* and patches only that shop's fields
+```
