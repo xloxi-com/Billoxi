@@ -14,6 +14,8 @@ describe("transaction numbers settings UI", () => {
     assert.match(settings, /Stay in edit mode with entered values after a failed save/);
     assert.match(settings, /settings-number-series/);
     assert.match(settings, /nextNumberFieldError/);
+    assert.match(settings, /Numbering policy/);
+    assert.match(settings, /resolveNumberingPolicy/);
     assert.match(settings, /requestNumberSeriesPeek/);
     assert.match(settings, /set\.resetBlockedUnsaved/);
     assert.match(settings, /set\.resetProtected/);

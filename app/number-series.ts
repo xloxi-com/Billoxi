@@ -8,6 +8,12 @@ export type NumberSeriesModuleId =
 
 export type NumberSeriesEntryMode = "auto" | "manual";
 
+/**
+ * sequential — continue from the protected floor (historical max / reclaimable tail).
+ * custom — honor merchant nextSequence when that exact number is available.
+ */
+export type NumberingPolicy = "sequential" | "custom";
+
 export type NumberSeriesEntry = {
   prefix: string;
   startingNumber: string;
@@ -15,11 +21,23 @@ export type NumberSeriesEntry = {
   /** Invoice (and similar): auto-allocate vs merchant types numbers manually. */
   entryMode?: NumberSeriesEntryMode;
   /**
-   * Next sequence to assign when higher than lastAllocated+1.
-   * Set from editable Preview in Settings.
+   * How Next Number interacts with historical high-water.
+   * Default sequential preserves classic floor behavior.
+   */
+  numberingPolicy?: NumberingPolicy;
+  /**
+   * Next sequence to assign.
+   * sequential: raised to at least lastAllocated+1 (except reclaimable tail).
+   * custom: used as-is when the number is not actively claimed.
    */
   nextSequence?: number;
 };
+
+export function resolveNumberingPolicy(
+  entry: Pick<NumberSeriesEntry, "numberingPolicy"> | null | undefined,
+): NumberingPolicy {
+  return entry?.numberingPolicy === "custom" ? "custom" : "sequential";
+}
 
 export type NumberSeriesMap = Record<NumberSeriesModuleId, NumberSeriesEntry>;
 
@@ -109,12 +127,17 @@ export function normalizeNumberSeriesEntry(
     input.entryMode === "manual" || input.entryMode === "auto"
       ? input.entryMode
       : defaults.entryMode;
+  const numberingPolicy =
+    input.numberingPolicy === "custom" || input.numberingPolicy === "sequential"
+      ? input.numberingPolicy
+      : defaults.numberingPolicy;
 
   return {
     prefix: typeof input.prefix === "string" ? input.prefix : defaults.prefix,
     startingNumber: digitsOnly(input.startingNumber, defaults.startingNumber),
     suffix: typeof input.suffix === "string" ? input.suffix : defaults.suffix,
     ...(entryMode ? { entryMode } : {}),
+    ...(numberingPolicy ? { numberingPolicy } : {}),
     ...(typeof input.nextSequence === "number" &&
     Number.isFinite(input.nextSequence) &&
     input.nextSequence >= 0
@@ -234,6 +257,10 @@ export function resolveNumberSeriesNextSequence(
     entry.nextSequence >= 0
       ? Math.floor(entry.nextSequence)
       : null;
+  // Custom policy: merchant Next Number controls allocation when available.
+  if (resolveNumberingPolicy(entry) === "custom" && seeded != null) {
+    return Math.max(0, seeded);
+  }
   if (seeded == null) return Math.max(start, fromLast);
   return Math.max(start, fromLast, seeded);
 }

@@ -80,6 +80,7 @@ import {
   NUMBER_SERIES_MODULES,
   numberingFromSeries,
   parseNumberSeriesDigits,
+  resolveNumberingPolicy,
   widenStartingNumberPad,
   type NumberSeriesEntry,
   type NumberSeriesMap,
@@ -208,6 +209,7 @@ function getNumberSeriesAlreadyUsedError(
     const entry = current[moduleId];
     const last = lastByModule[moduleId];
     if (last == null) continue;
+    const policy = resolveNumberingPolicy(entry);
 
     const startAt = Number.parseInt(entry.startingNumber, 10);
     const prevStart = Number.parseInt(saved[moduleId].startingNumber, 10);
@@ -220,7 +222,9 @@ function getNumberSeriesAlreadyUsedError(
       seriesKeyFromEntry(entry) !== seriesKeyFromEntry(saved[moduleId]);
 
     // Starting-number reuse only applies within the same series key.
+    // Custom policy: starting number is pad/series base; Next Number is authoritative.
     if (
+      policy !== "custom" &&
       !seriesChanged &&
       (previousStart == null || previousStart !== start) &&
       start <= last
@@ -231,6 +235,7 @@ function getNumberSeriesAlreadyUsedError(
     }
 
     if (
+      policy !== "custom" &&
       typeof entry.nextSequence === "number" &&
       Number.isFinite(entry.nextSequence) &&
       entry.nextSequence <= last
@@ -274,8 +279,11 @@ function nextNumberFieldError(
   const sequence =
     parsed?.sequence ??
     Number.parseInt(rawValue.replace(/\D/g, ""), 10);
-  if (!Number.isFinite(sequence)) {
+  if (!Number.isFinite(sequence) || sequence < 0) {
     return "Invalid number";
+  }
+  if (resolveNumberingPolicy(entry) === "custom") {
+    return undefined;
   }
   if (
     last != null &&
@@ -1050,6 +1058,7 @@ export async function action({ request }: ActionFunctionArgs) {
         ? previousInvoiceStart
         : null;
     if (
+      resolveNumberingPolicy(invoiceEntry) !== "custom" &&
       !invoiceSeriesChanged &&
       invoiceLast != null &&
       (previousInvoiceStartAt == null ||
@@ -3185,6 +3194,50 @@ export default function SettingsPage() {
                                   <Text as="h3" variant="headingSm">
                                     {settingsModuleLabel(language, module.id)}
                                   </Text>
+                                  <div className="settings-number-series__policy">
+                                    {isEditingSeries ? (
+                                      <Select
+                                        label="Numbering policy"
+                                        options={[
+                                          {
+                                            label: "Automatic sequential",
+                                            value: "sequential",
+                                          },
+                                          {
+                                            label: "Custom sequence",
+                                            value: "custom",
+                                          },
+                                        ]}
+                                        value={resolveNumberingPolicy(entry)}
+                                        onChange={(value) =>
+                                          updateSeriesEntry(module.id, {
+                                            numberingPolicy:
+                                              value === "custom"
+                                                ? "custom"
+                                                : "sequential",
+                                          })
+                                        }
+                                        helpText={
+                                          resolveNumberingPolicy(entry) ===
+                                          "custom"
+                                            ? "Next Number is used when that exact number is available. Issued and voided numbers stay protected."
+                                            : "Continues from the protected floor. Historical issued numbers stay protected."
+                                        }
+                                      />
+                                    ) : (
+                                      <BlockStack gap="100">
+                                        <Text as="span" tone="subdued">
+                                          Numbering policy
+                                        </Text>
+                                        <Text as="span" fontWeight="semibold">
+                                          {resolveNumberingPolicy(entry) ===
+                                          "custom"
+                                            ? "Custom sequence"
+                                            : "Automatic sequential"}
+                                        </Text>
+                                      </BlockStack>
+                                    )}
+                                  </div>
                                   <div className="settings-number-series__fields">
                                     <div className="settings-number-series__field settings-number-series__field--prefix">
                                       {isEditingSeries ? (

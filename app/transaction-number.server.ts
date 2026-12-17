@@ -6,6 +6,7 @@ import {
   formatNumberSeriesValue,
   normalizeNumberSeries,
   parseNumberSeriesDigits,
+  resolveNumberingPolicy,
   resolveNumberSeriesNextSequence,
   widenStartingNumberPad,
   type NumberSeriesEntry,
@@ -119,6 +120,7 @@ function mergeSeriesEntry(
     startingNumber: passed.startingNumber || stored.startingNumber,
     suffix: passed.suffix ?? stored.suffix ?? "",
     entryMode: passed.entryMode ?? stored.entryMode,
+    numberingPolicy: passed.numberingPolicy ?? stored.numberingPolicy,
     // Never carry the previous prefix's nextSequence into a different series.
     nextSequence: seriesChanged
       ? typeof passed.nextSequence === "number"
@@ -472,9 +474,26 @@ export async function peekNextDocumentNumber(
           db,
         )
       : null;
-  const sequence =
-    reclaimable ??
-    resolveNumberSeriesNextSequence(resolved, floor.lastAllocatedSequence);
+  const policy = resolveNumberingPolicy(resolved);
+  const seeded =
+    typeof resolved.nextSequence === "number" &&
+    Number.isFinite(resolved.nextSequence)
+      ? Math.floor(resolved.nextSequence)
+      : null;
+  // Custom with an explicit Next Number: honor it (availability checked on save/alloc).
+  // Reclaimable tail still wins for sequential / when it matches the seed.
+  let sequence: number;
+  if (
+    reclaimable != null &&
+    (policy === "sequential" || seeded == null || seeded === reclaimable)
+  ) {
+    sequence = reclaimable;
+  } else {
+    sequence = resolveNumberSeriesNextSequence(
+      resolved,
+      floor.lastAllocatedSequence,
+    );
+  }
   return {
     sequence,
     documentNumber: formatAllocatedNumber(resolved, sequence),
@@ -531,6 +550,37 @@ export async function getReclaimableInvoiceTailSequence(
     floor.lastAllocatedSequence,
     prisma,
   );
+}
+
+/** Raise stored nextSequence in the same transaction as allocation (never lower). */
+async function bumpStoredNextSequence(
+  tx: Tx,
+  shop: string,
+  documentType: NumberSeriesModuleId,
+  nextSequence: number,
+): Promise<void> {
+  const raised = Math.floor(nextSequence);
+  if (!Number.isFinite(raised) || raised < 0) return;
+  const stored = await readStoredSeriesEntry(shop, documentType, tx);
+  const existing =
+    typeof stored?.nextSequence === "number" &&
+    Number.isFinite(stored.nextSequence)
+      ? Math.floor(stored.nextSequence)
+      : null;
+  if (existing != null && existing >= raised) return;
+
+  await tx.$executeRaw`
+    UPDATE "ShopSettings"
+    SET
+      "numberSeries" = jsonb_set(
+        COALESCE("numberSeries", '{}'::jsonb),
+        ARRAY[${documentType}::text, 'nextSequence']::text[],
+        to_jsonb(${raised}::int),
+        true
+      ),
+      "updatedAt" = CURRENT_TIMESTAMP
+    WHERE shop = ${shop}
+  `;
 }
 
 async function persistHighWater(
@@ -676,10 +726,13 @@ export async function reserveDocumentNumber(
       resolveNumberSeriesNextSequence(resolved, floor.lastAllocatedSequence);
     const allowedTail =
       reclaimable != null && parsed?.sequence === reclaimable;
+    const policy = resolveNumberingPolicy(resolved);
     if (await claimedNumberExists(tx, args.shop, args.documentType, documentNumber)) {
       throw new Error(`Document number ${documentNumber} is already used`);
     }
+    // Sequential keeps historical-floor protection; custom uses exact availability.
     if (
+      policy !== "custom" &&
       parsed &&
       floor.lastAllocatedSequence != null &&
       parsed.sequence <= floor.lastAllocatedSequence &&
@@ -696,8 +749,24 @@ export async function reserveDocumentNumber(
     );
     sequence = next.sequence;
     documentNumber = next.documentNumber;
-    if (await claimedNumberExists(tx, args.shop, args.documentType, documentNumber)) {
-      throw new Error(`Document number ${documentNumber} is already used`);
+    // Under the series lock, skip already-claimed numbers so concurrent
+    // custom/sequential issuers serialize onto distinct values.
+    for (let attempt = 0; attempt < 500; attempt++) {
+      if (
+        !(await claimedNumberExists(
+          tx,
+          args.shop,
+          args.documentType,
+          documentNumber,
+        ))
+      ) {
+        break;
+      }
+      sequence += 1;
+      documentNumber = formatAllocatedNumber(resolved, sequence);
+      if (attempt === 499) {
+        throw new Error(`Document number ${documentNumber} is already used`);
+      }
     }
   }
 
@@ -727,6 +796,7 @@ export async function reserveDocumentNumber(
     )
   `;
   await persistHighWater(tx, args.shop, args.documentType, seriesKey, sequence);
+  await bumpStoredNextSequence(tx, args.shop, args.documentType, sequence + 1);
   return { sequence, documentNumber, seriesKey };
 }
 
@@ -895,6 +965,12 @@ export async function assertManualDocumentNumberAvailable(args: {
             prisma,
           )
         : null;
+    const policy = resolveNumberingPolicy(args.entry);
+    // Custom policy: exact availability only (claimed check above). Do not
+    // treat historical high-water alone as a ban on unused numbers.
+    if (policy === "custom") {
+      return null;
+    }
     if (
       floor.lastAllocatedSequence != null &&
       parsed.sequence <= floor.lastAllocatedSequence &&
@@ -942,11 +1018,16 @@ export async function validateSeriesSettingsAgainstFloor(args: {
     floor.lastAllocatedSequence,
   );
   const documentNumber = formatAllocatedNumber(entry, requested);
+  const policy = resolveNumberingPolicy(entry);
 
   if (typeof entry.nextSequence === "number") {
     if (requested === reclaimable) return null;
     if (await claimedNumberExists(prisma, args.shop, args.documentType, documentNumber)) {
       return `${documentNumber} is already used`;
+    }
+    // Custom: unused numbers below historical max are allowed.
+    if (policy === "custom") {
+      return null;
     }
     if (requested < defaultNext) {
       if (requested <= floor.lastAllocatedSequence) {
