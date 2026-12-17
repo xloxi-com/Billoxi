@@ -1657,6 +1657,7 @@ function SalesOrderDocumentPageInner() {
 
   useCurrentSalesOrderRefresh({
     enabled: !isIssuedDocument,
+    mode: "detail",
     paused:
       invoiceEditOpen ||
       deleteInvoiceOpen ||
@@ -2873,8 +2874,9 @@ function SalesOrderDocumentPageInner() {
     templateQuery,
   ]);
 
-  const handleReload = useCallback(() => {
+  const handleReloadIssued = useCallback(() => {
     if (
+      !isIssuedDocument ||
       isConverting ||
       isDownloading ||
       isPrinting ||
@@ -2883,12 +2885,12 @@ function SalesOrderDocumentPageInner() {
     ) {
       return;
     }
-    // Bust short-lived caches then revalidate via POST shouldRevalidate.
     convertFetcher.submit({ intent: "reload" }, { method: "post" });
   }, [
     convertFetcher,
     isConverting,
     isDownloading,
+    isIssuedDocument,
     isPrinting,
     isSendingEmail,
     revalidator.state,
@@ -2947,24 +2949,26 @@ function SalesOrderDocumentPageInner() {
           {t("detail.viewCreditNote")}
         </s-button>
       ) : null}
-      <s-button
-        slot="secondary-actions"
-        icon="refresh"
-        loading={
-          revalidator.state !== "idle" || isConverting || undefined
-        }
-        disabled={
-          isConverting ||
-          isDownloading ||
-          isPrinting ||
-          isSendingEmail ||
-          revalidator.state !== "idle" ||
-          undefined
-        }
-        onClick={handleReload}
-      >
-        {isIssuedDocument ? t("list.reload") : t("sync.refreshFromShopify")}
-      </s-button>
+      {isIssuedDocument ? (
+        <s-button
+          slot="secondary-actions"
+          icon="refresh"
+          loading={
+            revalidator.state !== "idle" || isConverting || undefined
+          }
+          disabled={
+            isConverting ||
+            isDownloading ||
+            isPrinting ||
+            isSendingEmail ||
+            revalidator.state !== "idle" ||
+            undefined
+          }
+          onClick={handleReloadIssued}
+        >
+          {t("list.reload")}
+        </s-button>
+      ) : null}
       {!isPackingSlip && !isReturn ? (
         <s-button
           slot="secondary-actions"
@@ -3081,32 +3085,11 @@ function SalesOrderDocumentPageInner() {
         </s-button>
       ) : null}
 
-      {!isIssuedDocument ? (
-        <div className="no-print" role="status" aria-live="polite">
-          {revalidator.state !== "idle" ? (
-            <p>{t("sync.refreshing")}</p>
-          ) : data.order.reconciliationFailed || data.order.syncWarning ? (
-            <p>
-              {t("sync.failed")}{" "}
-              {data.order.syncWarning || t("sync.unreconciled")}{" "}
-              <button type="button" onClick={handleReload}>
-                {t("sync.retry")}
-              </button>
-            </p>
-          ) : (
-            <p>
-              {data.order.refreshedAt
-                ? `${t("sync.synced")} · ${t("sync.lastRefreshed").replace(
-                    "{time}",
-                    new Date(data.order.refreshedAt).toLocaleString(language),
-                  )}`
-                : t("sync.failed")}
-              {data.order.syncLimitation
-                ? ` · ${t("sync.limitation")}`
-                : ""}
-            </p>
-          )}
-        </div>
+      {!isIssuedDocument &&
+      (data.order.reconciliationFailed || data.order.syncWarning) ? (
+        <s-banner tone="critical">
+          {data.order.syncWarning || t("sync.unreconciled")}
+        </s-banner>
       ) : null}
 
       <div ref={documentPageRef} className="sales-order-document-page">

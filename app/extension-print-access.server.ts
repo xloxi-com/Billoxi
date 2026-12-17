@@ -86,7 +86,7 @@ export function currentSalesOrderPrintBlockReason(order: {
 } | null): string | null {
   if (!order) return "Order not found.";
   if (order.reconciliationFailed) {
-    return "Sales Order totals do not reconcile with Shopify. Refresh from Shopify and retry.";
+    return "Sales Order totals do not reconcile with Shopify. Wait for automatic sync to finish, then retry.";
   }
   return null;
 }

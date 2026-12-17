@@ -3723,43 +3723,23 @@ export default function SalesOrderPage() {
         resolvePath={resolveOrderPath}
       />
       <s-page heading={pageHeading} inlineSize="large">
-        <s-button
-          slot="secondary-actions"
-          variant="secondary"
-          icon="refresh"
-          disabled={isBusy || revalidator.state !== "idle" || undefined}
-          onClick={handleReload}
-        >
-          {isInvoiceList ||
-          isCreditNoteList ||
-          isPackingSlipList ||
-          isReturnList ||
-          isDraftList
-            ? t("list.reload")
-            : t("sync.refreshFromShopify")}
-        </s-button>
+        {isInvoiceList ||
+        isCreditNoteList ||
+        isPackingSlipList ||
+        isReturnList ||
+        isDraftList ? (
+          <s-button
+            slot="secondary-actions"
+            variant="secondary"
+            icon="refresh"
+            disabled={isBusy || revalidator.state !== "idle" || undefined}
+            onClick={handleReload}
+          >
+            {t("list.reload")}
+          </s-button>
+        ) : null}
         <div className="sales-orders-page" ref={pageRef}>
         {columnsMenuPortal}
-        {!isInvoiceList &&
-        !isCreditNoteList &&
-        !isPackingSlipList &&
-        !isReturnList &&
-        !isDraftList ? (
-          <div role="status" aria-live="polite" style={{ marginBottom: 12 }}>
-            {revalidator.state !== "idle" ? (
-              <p>{t("sync.refreshing")}</p>
-            ) : (
-              <p>
-                {data.refreshedAt
-                  ? `${t("sync.synced")} · ${t("sync.lastRefreshed").replace(
-                      "{time}",
-                      new Date(data.refreshedAt).toLocaleString(language),
-                    )}`
-                  : t("sync.failed")}
-              </p>
-            )}
-          </div>
-        ) : null}
         {(isDraftList || isReturnList) && data.scopeError ? (
           <div style={{ marginBottom: 16 }}>
             <Banner

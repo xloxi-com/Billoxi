@@ -491,41 +491,12 @@ export function mapCurrentSalesOrderTotals(
   }
 
   const blocking: string[] = [];
+  // Soft limitations (tax-inclusive line discount opacity, order-level tax
+  // instead of historical line taxLines, currentTaxLines vs shipping tax) are
+  // expected Shopify field semantics — not sync failures. Line UI already uses
+  // discountUnknown / taxUnknown (em dash). Do not surface them as a permanent
+  // "amounts cannot be shown exactly" banner.
   const limitations: string[] = [];
-
-  if (mapped.taxInclusiveDiscountLimitation) {
-    limitations.push(
-      "Tax-inclusive line discounts cannot be allocated from mixed tax bases. Order discount remains Shopify currentTotalDiscountsSet.",
-    );
-  }
-  if (!moneyIsZero(tax, currencyCode)) {
-    limitations.push(
-      "Current line tax amounts cannot be derived from historical taxLines; order tax uses currentTotalTaxSet.",
-    );
-  }
-  if (order.currentTaxLines && order.currentTaxLines.length > 0) {
-    let taxLineSum = formatMoneyAmount("0", currencyCode) || "0";
-    for (const line of order.currentTaxLines) {
-      const amount = readMoneyBagAmount(line?.priceSet);
-      if (!amount) continue;
-      const formatted = formatMoneyAmount(amount.amount, currencyCode);
-      if (formatted == null) continue;
-      const next = addMoney(taxLineSum, formatted, currencyCode);
-      if (next == null) {
-        taxLineSum = "";
-        break;
-      }
-      taxLineSum = next;
-    }
-    if (
-      taxLineSum &&
-      !moneyEquals(taxLineSum, tax, currencyCode)
-    ) {
-      limitations.push(
-        "Shopify currentTaxLines do not sum to currentTotalTaxSet. The order tax total remains currentTotalTaxSet.",
-      );
-    }
-  }
 
   if (shopifyQty !== mapped.currentQuantity) {
     blocking.push(

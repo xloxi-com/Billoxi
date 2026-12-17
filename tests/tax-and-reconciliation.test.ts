@@ -112,6 +112,9 @@ describe("tax-exclusive and tax-inclusive current Sales Order math", () => {
     assert.equal(totals.discount, "2.00");
     assert.equal(totals.taxInclusiveDiscountLimitation, true);
     assert.equal(totals.reconciliationFailed, false);
+    // SO-0023-class: tax-inclusive + order discount + non-zero tax must not
+    // produce a permanent syncLimitation ("Some line amounts cannot be shown exactly").
+    assert.equal(totals.limitation, undefined);
   });
 
   it("5 multiple VAT rates stay on currentTaxLines, not historical line tax", () => {
@@ -147,7 +150,7 @@ describe("tax-exclusive and tax-inclusive current Sales Order math", () => {
     assert.equal(mapped.lineItems[0]?.taxUnknown, true);
     assert.equal(totals.tax, "2.55");
     assert.equal(totals.reconciliationFailed, false);
-    assert.equal(totals.limitation?.includes("do not sum"), false);
+    assert.equal(totals.limitation, undefined);
   });
 
   it("keeps currentTotalTaxSet when currentTaxLines omit shipping tax", () => {
@@ -165,7 +168,9 @@ describe("tax-exclusive and tax-inclusive current Sales Order math", () => {
       mapped,
     );
     assert.equal(totals.tax, "3.15");
-    assert.match(totals.limitation || "", /do not sum/);
+    // Soft tax-line vs total mismatch is expected (e.g. shipping tax) and must
+    // not surface as a permanent syncLimitation banner.
+    assert.equal(totals.limitation, undefined);
     assert.equal(totals.reconciliationFailed, false);
   });
 

@@ -1,7 +1,9 @@
 import { useEffect, useRef } from "react";
 
-const BASE_INTERVAL_MS = 30_000;
+/** Adaptive fallback when webhooks already invalidated server caches. */
+const BASE_INTERVAL_MS = 20_000;
 const MAX_BACKOFF_MS = 120_000;
+const DETAIL_INTERVAL_MS = 12_000;
 
 type RevalidatorLike = {
   state: string;
@@ -17,9 +19,19 @@ export function useCurrentSalesOrderRefresh(options: {
   enabled: boolean;
   paused?: boolean;
   failed?: boolean;
+  /** Detail views poll a bit more often than list views. */
+  mode?: "list" | "detail";
   revalidator: RevalidatorLike;
 }) {
-  const { enabled, paused = false, failed = false, revalidator } = options;
+  const {
+    enabled,
+    paused = false,
+    failed = false,
+    mode = "list",
+    revalidator,
+  } = options;
+  const baseIntervalMs =
+    mode === "detail" ? DETAIL_INTERVAL_MS : BASE_INTERVAL_MS;
   const revalidatorRef = useRef(revalidator);
   revalidatorRef.current = revalidator;
   const pausedRef = useRef(paused);
@@ -33,12 +45,13 @@ export function useCurrentSalesOrderRefresh(options: {
   useEffect(() => {
     if (revalidator.state === "idle") {
       inFlightRef.current = false;
-      if (!failed) backoffMsRef.current = BASE_INTERVAL_MS;
+      if (!failed) backoffMsRef.current = baseIntervalMs;
     }
-  }, [failed, revalidator.state]);
+  }, [baseIntervalMs, failed, revalidator.state]);
 
   useEffect(() => {
     if (!enabled || typeof window === "undefined") return;
+    backoffMsRef.current = baseIntervalMs;
 
     const canRefresh = () => {
       if (pausedRef.current) return false;
@@ -68,7 +81,7 @@ export function useCurrentSalesOrderRefresh(options: {
       }
       const delay = failedRef.current
         ? backoffMsRef.current
-        : BASE_INTERVAL_MS;
+        : baseIntervalMs;
       timerRef.current = window.setTimeout(() => {
         const started = canRefresh();
         refreshNow();
@@ -78,7 +91,7 @@ export function useCurrentSalesOrderRefresh(options: {
             MAX_BACKOFF_MS,
           );
         } else if (!failedRef.current) {
-          backoffMsRef.current = BASE_INTERVAL_MS;
+          backoffMsRef.current = baseIntervalMs;
         }
         schedule();
       }, delay);
@@ -108,6 +121,8 @@ export function useCurrentSalesOrderRefresh(options: {
       schedule();
     };
 
+    // Immediate sync when the merchant opens / returns to the document.
+    refreshNow();
     window.addEventListener("focus", refreshNow);
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("offline", onOffline);
@@ -121,5 +136,5 @@ export function useCurrentSalesOrderRefresh(options: {
       window.removeEventListener("offline", onOffline);
       window.removeEventListener("online", onOnline);
     };
-  }, [enabled]);
+  }, [baseIntervalMs, enabled]);
 }

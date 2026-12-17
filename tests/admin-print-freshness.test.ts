@@ -68,7 +68,7 @@ describe("admin print freshness", () => {
     );
     assert.equal(
       currentSalesOrderPrintBlockReason({ reconciliationFailed: true }),
-      "Sales Order totals do not reconcile with Shopify. Refresh from Shopify and retry.",
+      "Sales Order totals do not reconcile with Shopify. Wait for automatic sync to finish, then retry.",
     );
     assert.equal(currentSalesOrderPrintBlockReason(null), "Order not found.");
   });

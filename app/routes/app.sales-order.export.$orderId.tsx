@@ -564,7 +564,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       {
         ok: false,
         error:
-          "Sales Order totals do not reconcile with Shopify. Refresh from Shopify and retry.",
+          "Sales Order totals do not reconcile with Shopify. Wait for automatic sync to finish, then retry.",
       },
       { status: 409 },
     );

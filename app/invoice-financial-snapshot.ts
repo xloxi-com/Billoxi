@@ -71,7 +71,7 @@ export function assertInvoiceDocumentIssuable(
   if (document.reconciliationFailed) {
     throw new InvoiceIssuanceError(
       "reconciliation-failed",
-      "Invoice totals do not reconcile with the current Shopify order. Refresh from Shopify and retry.",
+      "Invoice totals do not reconcile with the current Shopify order. Wait for automatic sync to finish, then retry.",
     );
   }
   if (!document.lineItems.length) {

@@ -709,7 +709,7 @@ async function prepareOrdersForPdf(args: {
     if (!order) return null;
     if (order.reconciliationFailed) {
       throw new Response(
-        "Sales Order totals do not reconcile with Shopify. Refresh from Shopify and retry.",
+        "Sales Order totals do not reconcile with Shopify. Wait for automatic sync to finish, then retry.",
         { status: 409 },
       );
     }
