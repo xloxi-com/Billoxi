@@ -3305,17 +3305,54 @@ export default function SettingsPage() {
                                       )}
                                     </div>
                                     <div className="settings-number-series__field settings-number-series__field--padding">
-                                      <BlockStack gap="100">
-                                        <Text as="span" tone="subdued">
-                                          {settingsT(
+                                      {isEditingSeries ? (
+                                        <TextField
+                                          label={settingsT(
                                             language,
                                             "set.colPadding",
                                           )}
-                                        </Text>
-                                        <Text as="span" fontWeight="semibold">
-                                          {padding}
-                                        </Text>
-                                      </BlockStack>
+                                          type="number"
+                                          min={1}
+                                          max={12}
+                                          value={padding}
+                                          onChange={(value) => {
+                                            const pad = Math.max(
+                                              1,
+                                              Math.min(
+                                                12,
+                                                Number.parseInt(value, 10) || 1,
+                                              ),
+                                            );
+                                            const numeric =
+                                              Number.parseInt(
+                                                entry.startingNumber.replace(
+                                                  /\D/g,
+                                                  "",
+                                                ),
+                                                10,
+                                              ) || 1;
+                                            updateSeriesEntry(module.id, {
+                                              startingNumber: String(
+                                                numeric,
+                                              ).padStart(pad, "0"),
+                                            });
+                                          }}
+                                          autoComplete="off"
+                                          helpText="Digit width for Starting / Next numbers"
+                                        />
+                                      ) : (
+                                        <BlockStack gap="100">
+                                          <Text as="span" tone="subdued">
+                                            {settingsT(
+                                              language,
+                                              "set.colPadding",
+                                            )}
+                                          </Text>
+                                          <Text as="span" fontWeight="semibold">
+                                            {padding}
+                                          </Text>
+                                        </BlockStack>
+                                      )}
                                     </div>
                                     <div className="settings-number-series__field settings-number-series__field--preview">
                                       <BlockStack gap="100">

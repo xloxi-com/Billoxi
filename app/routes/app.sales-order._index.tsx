@@ -43,6 +43,7 @@ import {
   Banner,
   Box,
   Button,
+  Checkbox,
   ChoiceList,
   EmptySearchResult,
   Icon,
@@ -1308,6 +1309,7 @@ export default function SalesOrderPage() {
     null,
   );
   const [creditReason, setCreditReason] = useState("");
+  const [confirmTestInvoiceBulk, setConfirmTestInvoiceBulk] = useState(false);
 
   const isBusy =
     isConverting ||
@@ -1724,8 +1726,19 @@ export default function SalesOrderPage() {
         formData.append("invoiceIds", invoiceId);
       }
     }
+    if (confirmTestInvoiceBulk) {
+      formData.set("confirmTestInvoice", "1");
+    }
     convertFetcher.submit(formData, { method: "post" });
-  }, [convertFetcher, isBusy, isConverting, orders, selectedResources]);
+    setConfirmTestInvoiceBulk(false);
+  }, [
+    confirmTestInvoiceBulk,
+    convertFetcher,
+    isBusy,
+    isConverting,
+    orders,
+    selectedResources,
+  ]);
 
   const handleDeleteCreditNotes = useCallback(() => {
     if (selectedResources.length === 0 || isConverting) return;
@@ -1959,6 +1972,9 @@ export default function SalesOrderPage() {
   const handleConfirmBulkAction = useCallback(() => {
     const action = confirmAction;
     setConfirmAction(null);
+    if (action !== "delete-invoice") {
+      setConfirmTestInvoiceBulk(false);
+    }
     if (!action) return;
     if (action === "invoice") handleConvertToInvoice();
     else if (action === "packing-slip") handleConvertToPackingSlip();
@@ -3784,7 +3800,11 @@ export default function SalesOrderPage() {
         ) : null}
         <Modal
           open={confirmAction !== null}
-          onClose={() => setConfirmAction(null)}
+          onClose={() => {
+            setConfirmAction(null);
+            setCreditReason("");
+            setConfirmTestInvoiceBulk(false);
+          }}
           title={confirmCopy?.title ?? "Are you sure?"}
           primaryAction={{
             content: confirmCopy?.confirm ?? "Confirm",
@@ -3807,6 +3827,7 @@ export default function SalesOrderPage() {
               onAction: () => {
                 setConfirmAction(null);
                 setCreditReason("");
+                setConfirmTestInvoiceBulk(false);
               },
             },
           ]}
@@ -3824,6 +3845,13 @@ export default function SalesOrderPage() {
                   autoComplete="off"
                   placeholder="Return, overcharge, goodwill…"
                   helpText="Shown on the credit note notes section."
+                />
+              ) : null}
+              {confirmAction === "delete-invoice" ? (
+                <Checkbox
+                  label="I confirm selected invoices are test invoices (required for issued test invoices). Official issued invoices must be voided or credited first."
+                  checked={confirmTestInvoiceBulk}
+                  onChange={setConfirmTestInvoiceBulk}
                 />
               ) : null}
             </BlockStack>

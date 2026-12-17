@@ -92,6 +92,8 @@ import {
 } from "../invoice-issuance.server";
 import {
   InvoiceLinkAmbiguousError,
+  describeInvoiceDeleteUi,
+  evaluateInvoiceNumberChange,
   loadInvoiceById,
   loadInvoicesForOrder,
 } from "../invoice-lifecycle.server";
@@ -516,6 +518,15 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   let orderPackingSlip = false;
   let orderReturn = false;
   let orderDraft = false;
+  let invoiceDeleteUi: {
+    canDelete: boolean;
+    needsTestConfirm: boolean;
+    reason: string;
+  } | null = null;
+  let invoiceNumberChange: {
+    allowed: boolean;
+    reason: string;
+  } | null = null;
 
   if (isCreditNote) {
     const [creditMeta, invoiceMeta, soNumbers] = await Promise.all([
@@ -597,6 +608,22 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     invoiceTerms = currentMeta?.terms ?? null;
     referenceNumber =
       soNumbers.get(order.id) || soNumbers.get(orderGid) || undefined;
+    const lifecycleInvoice =
+      requestedInvoice ||
+      (currentMeta?.id
+        ? await loadInvoiceById(session.shop, currentMeta.id)
+        : null);
+    if (lifecycleInvoice) {
+      const [deleteUi, numberChange] = await Promise.all([
+        describeInvoiceDeleteUi(session.shop, lifecycleInvoice),
+        evaluateInvoiceNumberChange(session.shop, lifecycleInvoice),
+      ]);
+      invoiceDeleteUi = deleteUi;
+      invoiceNumberChange = {
+        allowed: numberChange.allowed,
+        reason: numberChange.reason,
+      };
+    }
   } else if (isDraft) {
     // Shopify DraftOrder — Billoxi DFT- from Settings series; Shopify #D… via order.name.
     orderDraft = true;
@@ -865,6 +892,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     creditNoteVoided,
     invoiceVoided,
     hasCreditNote,
+    invoiceDeleteUi,
+    invoiceNumberChange,
     // Status ribbons (Invoiced / Confirmed / Voided) are for admin app staff only (never included in print/PDF).
     isAdmin: true,
   };
@@ -2711,7 +2740,9 @@ function SalesOrderDocumentPageInner() {
       return;
     }
     if (!isInvoice) return;
-    if (!invoiceVoided && !confirmTestInvoice && !data.hasCreditNote) return;
+    const deleteUi = data.invoiceDeleteUi;
+    if (!deleteUi?.canDelete) return;
+    if (deleteUi.needsTestConfirm && !confirmTestInvoice) return;
     setDeleteInvoiceOpen(false);
     const payload: Record<string, string> = { intent: "delete-invoice" };
     const selectedInvoiceId = searchParams.get("invoiceId");
@@ -2721,8 +2752,7 @@ function SalesOrderDocumentPageInner() {
   }, [
     confirmTestInvoice,
     convertFetcher,
-    data.hasCreditNote,
-    invoiceVoided,
+    data.invoiceDeleteUi,
     isConverting,
     isCreditNote,
     isDraft,
@@ -3512,9 +3542,9 @@ function SalesOrderDocumentPageInner() {
             destructive: true,
             disabled:
               isInvoice &&
-              !invoiceVoided &&
-              !confirmTestInvoice &&
-              !data.hasCreditNote,
+              (!(data.invoiceDeleteUi?.canDelete ?? false) ||
+                (Boolean(data.invoiceDeleteUi?.needsTestConfirm) &&
+                  !confirmTestInvoice)),
             onAction: handleDeleteInvoice,
             loading:
               isConverting &&
@@ -3537,28 +3567,42 @@ function SalesOrderDocumentPageInner() {
           ]}
         >
           <Modal.Section>
-            <Text as="p">
-              {isCreditNote
-                ? t("detail.deleteCreditNoteBody")
-                : isPackingSlip
-                  ? t("detail.deletePackingSlipBody")
-                  : isReturn
-                    ? t("detail.deleteReturnBody")
-                    : isDraft
-                      ? t("detail.deleteDraftBody")
-                      : data.hasCreditNote
-                        ? t("detail.deleteInvoiceHasCredit")
-                        : invoiceVoided
-                          ? t("detail.deleteInvoiceVoided")
-                          : t("detail.deleteInvoiceBody")}
-            </Text>
-            {isInvoice && !invoiceVoided && !data.hasCreditNote ? (
-              <Checkbox
-                label="I confirm this is a test invoice and it may be permanently deleted."
-                checked={confirmTestInvoice}
-                onChange={setConfirmTestInvoice}
-              />
-            ) : null}
+            <BlockStack gap="300">
+              <Text as="p">
+                {isCreditNote
+                  ? t("detail.deleteCreditNoteBody")
+                  : isPackingSlip
+                    ? t("detail.deletePackingSlipBody")
+                    : isReturn
+                      ? t("detail.deleteReturnBody")
+                      : isDraft
+                        ? t("detail.deleteDraftBody")
+                        : data.invoiceDeleteUi?.reason
+                          ? data.invoiceDeleteUi.reason
+                          : data.hasCreditNote
+                            ? t("detail.deleteInvoiceHasCredit")
+                            : invoiceVoided
+                              ? t("detail.deleteInvoiceVoided")
+                              : t("detail.deleteInvoiceBody")}
+              </Text>
+              {isInvoice &&
+              data.invoiceDeleteUi?.canDelete &&
+              data.invoiceDeleteUi.needsTestConfirm ? (
+                <Checkbox
+                  label="I confirm this is a test invoice and it may be permanently deleted."
+                  checked={confirmTestInvoice}
+                  onChange={setConfirmTestInvoice}
+                />
+              ) : null}
+              {isInvoice &&
+              !data.invoiceDeleteUi?.canDelete &&
+              canVoidInvoice ? (
+                <Text as="p" tone="subdued">
+                  Use Void first, then delete if retention rules allow. Credit
+                  notes, payments, refunds, and Shopify orders are not deleted.
+                </Text>
+              ) : null}
+            </BlockStack>
           </Modal.Section>
         </Modal>
         <Modal
@@ -3602,20 +3646,34 @@ function SalesOrderDocumentPageInner() {
                 gap="base"
                 alignItems="end"
               >
-                <s-text-field
-                  label={
-                    isCreditNote
-                      ? t("detail.numberCreditNote")
-                      : isInvoice
-                        ? t("detail.numberInvoice")
-                        : isDraft
-                          ? t("detail.numberDraft")
-                          : t("detail.numberSalesOrder")
-                  }
-                  value={editInvoiceNumber}
-                  onInput={handleInvoiceNumberInput}
-                  autocomplete="off"
-                />
+                <s-stack direction="block" gap="small-200">
+                  <s-text-field
+                    label={
+                      isCreditNote
+                        ? t("detail.numberCreditNote")
+                        : isInvoice
+                          ? t("detail.numberInvoice")
+                          : isDraft
+                            ? t("detail.numberDraft")
+                            : t("detail.numberSalesOrder")
+                    }
+                    value={editInvoiceNumber}
+                    onInput={handleInvoiceNumberInput}
+                    autocomplete="off"
+                    {...(isInvoice &&
+                    data.invoiceNumberChange &&
+                    !data.invoiceNumberChange.allowed
+                      ? { readOnly: true }
+                      : {})}
+                  />
+                  {isInvoice &&
+                  data.invoiceNumberChange &&
+                  !data.invoiceNumberChange.allowed ? (
+                    <Text as="p" tone="subdued">
+                      {data.invoiceNumberChange.reason}
+                    </Text>
+                  ) : null}
+                </s-stack>
                 <s-date-field
                   label={
                     isCreditNote
