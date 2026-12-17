@@ -1044,6 +1044,10 @@ async function storeListCacheEntry(args: {
   now: number;
 }) {
   if (args.revision < 0) return;
+  // If a webhook bumped the shared revision while this fetch was in flight,
+  // do not repopulate the isolate cache with pre-invalidation data.
+  const latestRevision = await readSalesOrderListRevision(args.shop);
+  if (latestRevision !== args.revision) return;
   const watermark = await readOrdersWatermark(args.admin);
   listWatermarkByShop.set(args.shop, watermark);
   listCache.set(args.key, {

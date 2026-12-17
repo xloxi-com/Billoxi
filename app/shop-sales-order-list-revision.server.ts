@@ -40,8 +40,9 @@ export function resetSalesOrderListRevisionMemoryForTests() {
 }
 
 /**
- * Bump the shared shop list revision. Safe under concurrent webhooks.
- * Returns the new revision (ms-based, monotonic per shop in practice).
+ * Bump the shared shop list revision. Concurrent webhooks are atomic via
+ * INSERT … ON CONFLICT and keep the monotonic max revision (never lose a
+ * higher value to a late writer).
  */
 export async function bumpSalesOrderListRevision(shop: string): Promise<number> {
   const trimmed = shop.trim();
@@ -50,7 +51,7 @@ export async function bumpSalesOrderListRevision(shop: string): Promise<number> 
   const id = revisionRowId(trimmed);
   const next = Date.now();
   try {
-    await prisma.$executeRaw`
+    const rows = await prisma.$queryRaw<Array<{ message: string | null }>>`
       INSERT INTO "DocumentEventLog" (
         id, shop, action, count, message, "createdAt"
       ) VALUES (
@@ -62,13 +63,22 @@ export async function bumpSalesOrderListRevision(shop: string): Promise<number> 
         CURRENT_TIMESTAMP
       )
       ON CONFLICT (id) DO UPDATE SET
-        message = EXCLUDED.message,
+        message = CASE
+          WHEN COALESCE(NULLIF(EXCLUDED.message, '')::bigint, 0)
+            > COALESCE(NULLIF("DocumentEventLog".message, '')::bigint, 0)
+          THEN EXCLUDED.message
+          ELSE "DocumentEventLog".message
+        END,
         count = "DocumentEventLog".count + 1,
         "createdAt" = CURRENT_TIMESTAMP,
         shop = EXCLUDED.shop
+      RETURNING message
     `;
-    remember(trimmed, next);
-    return next;
+    const stored = Number(rows[0]?.message || next);
+    const revision =
+      Number.isFinite(stored) && stored > 0 ? stored : next;
+    remember(trimmed, revision);
+    return revision;
   } catch (error) {
     // Fail open for local/unit paths without the table; still bump memory so
     // the receiving isolate does not keep serving its own stale list cache.

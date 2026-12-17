@@ -116,5 +116,56 @@ describe(
         resetSalesOrderListRevisionMemoryForTests();
       }
     });
+
+    it("keeps the max revision under concurrent bumps", async () => {
+      const shop = `so-list-rev-race-${Date.now()}.myshopify.com`;
+      try {
+        const results = await Promise.all(
+          Array.from({ length: 20 }, () => bumpSalesOrderListRevision(shop)),
+        );
+        resetSalesOrderListRevisionMemoryForTests();
+        const stored = await readSalesOrderListRevision(shop);
+        assert.equal(stored, Math.max(...results));
+        const rows = await prisma.$queryRaw<Array<{ count: number | bigint }>>`
+          SELECT count FROM "DocumentEventLog"
+          WHERE shop = ${shop} AND action = ${SALES_ORDER_LIST_REVISION_ACTION}
+        `;
+        assert.equal(rows.length, 1);
+        assert.ok(Number(rows[0]?.count) >= 20);
+      } finally {
+        await prisma.$executeRaw`
+          DELETE FROM "DocumentEventLog"
+          WHERE shop = ${shop} AND action = ${SALES_ORDER_LIST_REVISION_ACTION}
+        `;
+        resetSalesOrderListRevisionMemoryForTests();
+      }
+    });
+
+    it("excludes revision rows from merchant activity event queries", async () => {
+      const shop = `so-list-rev-ui-${Date.now()}.myshopify.com`;
+      try {
+        await bumpSalesOrderListRevision(shop);
+        const { loadRecentDocumentEvents } = await import(
+          "../app/document-event-log.server.ts"
+        );
+        const events = await loadRecentDocumentEvents(shop, 50);
+        assert.equal(
+          events.some((event) => event.action === SALES_ORDER_LIST_REVISION_ACTION),
+          false,
+        );
+        assert.equal(
+          events.every((event) =>
+            ["printed", "downloaded", "sent", "uploaded"].includes(event.action),
+          ),
+          true,
+        );
+      } finally {
+        await prisma.$executeRaw`
+          DELETE FROM "DocumentEventLog"
+          WHERE shop = ${shop} AND action = ${SALES_ORDER_LIST_REVISION_ACTION}
+        `;
+        resetSalesOrderListRevisionMemoryForTests();
+      }
+    });
   },
 );
