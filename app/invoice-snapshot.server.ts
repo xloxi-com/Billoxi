@@ -19,15 +19,34 @@ function isMissingSnapshotColumnError(error: unknown) {
 export async function loadInvoiceFinancialSnapshot(
   shop: string,
   orderGid: string,
+  invoiceId?: string | null,
 ): Promise<InvoiceFinancialSnapshot | null> {
   try {
-    const rows = await prisma.$queryRaw<Array<{ financialSnapshot: unknown }>>`
-      SELECT "financialSnapshot"
-      FROM "OrderInvoiceStatus"
-      WHERE shop = ${shop}
-        AND "orderGid" = ${orderGid}
-      LIMIT 1
-    `;
+    const rows = invoiceId
+      ? await prisma.$queryRaw<Array<{ financialSnapshot: unknown }>>`
+          SELECT "financialSnapshot"
+          FROM "OrderInvoiceStatus"
+          WHERE shop = ${shop}
+            AND id = ${invoiceId}
+            AND "orderGid" = ${orderGid}
+          LIMIT 1
+        `
+      : await prisma.$queryRaw<Array<{ financialSnapshot: unknown }>>`
+          SELECT "financialSnapshot"
+          FROM "OrderInvoiceStatus"
+          WHERE shop = ${shop}
+            AND "orderGid" = ${orderGid}
+          ORDER BY
+            CASE WHEN "archivedAt" IS NULL THEN 0 ELSE 1 END,
+            CASE
+              WHEN "voidedAt" IS NULL
+                AND COALESCE("lifecycleStatus", 'issued') = 'issued'
+              THEN 0
+              ELSE 1
+            END,
+            "invoicedAt" ASC
+          LIMIT 1
+        `;
     const snapshot = parseInvoiceFinancialSnapshot(rows[0]?.financialSnapshot);
     if (!snapshot) return null;
     if (!invoiceSnapshotBelongsTo(snapshot, shop, orderGid)) return null;
@@ -53,8 +72,18 @@ export async function loadInvoiceFinancialSnapshots(
       WHERE shop = ${shop}
         AND "orderGid" IN (${Prisma.join(orderGids)})
         AND "financialSnapshot" IS NOT NULL
+        AND "archivedAt" IS NULL
+      ORDER BY
+        CASE
+          WHEN "voidedAt" IS NULL
+            AND COALESCE("lifecycleStatus", 'issued') = 'issued'
+          THEN 0
+          ELSE 1
+        END,
+        "invoicedAt" DESC
     `;
     for (const row of rows) {
+      if (snapshots.has(row.orderGid)) continue;
       const snapshot = parseInvoiceFinancialSnapshot(row.financialSnapshot);
       if (snapshot && invoiceSnapshotBelongsTo(snapshot, shop, row.orderGid)) {
         snapshots.set(row.orderGid, snapshot);

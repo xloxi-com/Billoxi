@@ -62,13 +62,23 @@ export async function getLastReturnAllocatedSequence(
 async function getLastReturnSequence(
   shop: string,
 ): Promise<number | null> {
+  const { persistRecoveredDocumentFloor } = await import(
+    "./transaction-number.server"
+  );
+  const series = returnSeriesEntry(
+    await loadNumberSeriesEntryForShop(shop, "return"),
+  );
+  const recovered = await persistRecoveredDocumentFloor(shop, "return", series);
   const maxRows = await prisma.$queryRaw<Array<{ maxSeq: number | null }>>`
     SELECT MAX(sequence) AS "maxSeq"
     FROM "OrderReturnStatus"
     WHERE shop = ${shop}
   `;
   const max = maxRows[0]?.maxSeq;
-  return typeof max === "number" && Number.isFinite(max) ? max : null;
+  const visible = typeof max === "number" && Number.isFinite(max) ? max : null;
+  if (recovered == null) return visible;
+  if (visible == null) return recovered;
+  return Math.max(recovered, visible);
 }
 
 async function getMaxReturnDigitWidth(

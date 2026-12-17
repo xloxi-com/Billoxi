@@ -271,6 +271,8 @@ function toDraftRow(
     creditNoteVoided: false,
     invoicedAt: null,
     invoiceNumber: "",
+    invoiceId: "",
+    invoiceArchived: false,
     invoiceVoided: false,
     paymentStatus: formatDraftStatus(statusKey),
     paymentStatusKey: statusKey,

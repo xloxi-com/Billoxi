@@ -470,7 +470,8 @@ describe("invoice issuance guards and snapshots", () => {
     const source = readFileSync("app/invoice-snapshot.server.ts", "utf8");
     const status = readFileSync("app/order-invoice-status.server.ts", "utf8");
     assert.match(source, /"financialSnapshot" IS NULL/);
-    assert.match(status, /AND "financialSnapshot" IS NULL/);
+    assert.match(status, /"financialSnapshot"/);
+    assert.match(status, /reserveDocumentNumber/);
   });
 
   it("20 duplicate paid webhook delivery stays idempotent", () => {
@@ -529,12 +530,17 @@ describe("invoice issuance guards and snapshots", () => {
 
   it("24 legacy invoices without a snapshot are not reconstructed", () => {
     const issuance = readFileSync("app/invoice-issuance.server.ts", "utf8");
-    assert.match(issuance, /existing\?\.documentNumber && !existingSnapshot/);
+    assert.match(issuance, /!wantsReplacement && existing\?\.documentNumber && !existingSnapshot/);
   });
 
-  it("25 conversion remains one invoice per Shopify order, matching current Billoxi rules", () => {
+  it("25 conversion keeps one active billing invoice per Shopify order", () => {
     const schema = readFileSync("prisma/schema.prisma", "utf8");
-    assert.match(schema, /@@unique\(\[shop, orderGid\]\)/);
+    const migration = readFileSync(
+      "prisma/migrations/20261217200000_invoice_lifecycle_and_document_numbers/migration.sql",
+      "utf8",
+    );
+    assert.match(schema, /@@unique\(\[shop, documentNumber\]\)/);
+    assert.match(migration, /OrderInvoiceStatus_active_billing_key/);
     const issuance = readFileSync("app/invoice-issuance.server.ts", "utf8");
     const status = readFileSync("app/order-invoice-status.server.ts", "utf8");
     assert.match(issuance, /markOrderInvoicedWithSnapshot/);
@@ -603,5 +609,41 @@ describe("synthetic converted invoice PDF", () => {
     assert.equal(invoice.shippingPrice, "0.00");
     assert.equal(invoice.total, "680.50");
     assert.equal(invoice.balanceDue, "680.50");
+  });
+
+  it("keeps the original invoice PDF number and renders a replacement with a new number", async () => {
+    primePdfFontsFromBase64({
+      regular: readFileSync("public/fonts/NotoSans-Regular.ttf").toString("base64"),
+      bold: readFileSync("public/fonts/NotoSans-Bold.ttf").toString("base64"),
+    });
+    const current = so0025CurrentDocument();
+    const snapshot = captureInvoiceFinancialSnapshot({
+      shop: "fixture.myshopify.com",
+      orderGid: current.id,
+      document: current,
+    });
+    const original = applyInvoiceFinancialSnapshot(current, snapshot);
+    original.documentNumber = "INV-000004";
+    const replacement = applyInvoiceFinancialSnapshot(current, snapshot);
+    replacement.documentNumber = "INV-000005";
+    const originalPdf = await buildSalesOrderPdfBytes({
+      order: original,
+      settings: defaultTemplateSettings("Invoice", "invoice-standard"),
+      storeDetails: { ...emptyStoreDetails, name: "Fixture Store" },
+      templateId: "invoice-standard",
+    });
+    const replacementPdf = await buildSalesOrderPdfBytes({
+      order: replacement,
+      settings: defaultTemplateSettings("Invoice", "invoice-standard"),
+      storeDetails: { ...emptyStoreDetails, name: "Fixture Store" },
+      templateId: "invoice-standard",
+    });
+    const originalText = extractPdfText(originalPdf);
+    const replacementText = extractPdfText(replacementPdf);
+    assert.match(originalText, /INV-000004/);
+    assert.doesNotMatch(originalText, /INV-000005/);
+    assert.match(replacementText, /INV-000005/);
+    assert.match(replacementText, /680,50|680\.50/);
+    assert.doesNotMatch(replacementText, /Jellico P52 Powerbank/);
   });
 });

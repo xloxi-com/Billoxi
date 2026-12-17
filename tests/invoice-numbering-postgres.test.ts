@@ -31,6 +31,8 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
     const shopFail = "numbering-fail.myshopify.com";
     await prisma.$executeRaw`DELETE FROM "OrderInvoiceStatus" WHERE shop IN (${shopA}, ${shopB}, ${shopFail})`;
     await prisma.$executeRaw`DELETE FROM "InvoiceNumberHighWater" WHERE shop IN (${shopA}, ${shopB}, ${shopFail})`;
+    await prisma.$executeRaw`DELETE FROM "DocumentNumberReservation" WHERE shop IN (${shopA}, ${shopB}, ${shopFail})`;
+    await prisma.$executeRaw`DELETE FROM "DocumentNumberHighWater" WHERE shop IN (${shopA}, ${shopB}, ${shopFail})`;
     await prisma.$executeRaw`DELETE FROM "DocumentEventLog" WHERE shop IN (${shopA}, ${shopB}, ${shopFail})`;
     await prisma.$executeRaw`DELETE FROM "OrderInvoiceDraftStatus" WHERE shop IN (${shopA}, ${shopB}, ${shopFail})`;
     await prisma.$executeRaw`DELETE FROM "ShopSettings" WHERE shop IN (${shopA}, ${shopB}, ${shopFail})`;
@@ -50,15 +52,16 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
     );
     assert.equal(first, "INV-0001");
 
-    await assert.rejects(
-      () => unmarkOrdersInvoiced(shopA, [order1]),
-      /Issued invoices cannot be deleted/,
-    );
-    const stillThere = await prisma.$queryRaw<Array<{ documentNumber: string }>>`
-      SELECT "documentNumber" FROM "OrderInvoiceStatus"
+    const archived = await unmarkOrdersInvoiced(shopA, [order1]);
+    assert.equal(archived, 1);
+    const stillThere = await prisma.$queryRaw<
+      Array<{ documentNumber: string; archivedAt: Date | null }>
+    >`
+      SELECT "documentNumber", "archivedAt" FROM "OrderInvoiceStatus"
       WHERE shop = ${shopA} AND "orderGid" = ${order1}
     `;
     assert.equal(stillThere[0]?.documentNumber, first);
+    assert.equal(Boolean(stillThere[0]?.archivedAt), true);
 
     await prisma.$executeRaw`
       INSERT INTO "DocumentEventLog" (
@@ -144,9 +147,59 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
       WHERE shop = 'numbering-fail.myshopify.com'
     `;
     assert.equal(failedRows[0]?.count, 0);
+    const failedReservations = await prisma.$queryRaw<Array<{ count: number }>>`
+      SELECT COUNT(*)::int AS count
+      FROM "DocumentNumberReservation"
+      WHERE shop = 'numbering-fail.myshopify.com'
+    `;
+    assert.equal(failedReservations[0]?.count, 0);
     await prisma.$executeRaw`
       ALTER TABLE "OrderInvoiceStatus" DROP CONSTRAINT numbering_verify_reject_snapshot
     `;
+
+    await voidOrdersInvoice(shopA, [order2]);
+    const replacement = await markOrderInvoicedWithSnapshot(
+      shopA,
+      order2,
+      snapshot(shopA, order2),
+      { allowReplacement: true, correctionReason: "Original invoice voided" },
+    );
+    assert.notEqual(replacement, second);
+    const history = await prisma.$queryRaw<
+      Array<{ documentNumber: string; replacesInvoiceId: string | null }>
+    >`
+      SELECT "documentNumber", "replacesInvoiceId"
+      FROM "OrderInvoiceStatus"
+      WHERE shop = ${shopA} AND "orderGid" = ${order2}
+      ORDER BY "invoicedAt" ASC
+    `;
+    assert.equal(history.length, 2);
+    assert.equal(history[0]?.documentNumber, second);
+    assert.equal(history[1]?.documentNumber, replacement);
+    assert.equal(Boolean(history[1]?.replacesInvoiceId), true);
+
+    const concurrentHundred = await Promise.all(
+      Array.from({ length: 100 }, (_, index) => {
+        const orderGid = `gid://shopify/Order/8${String(index).padStart(3, "0")}`;
+        return markOrderInvoicedWithSnapshot(
+          shopA,
+          orderGid,
+          snapshot(shopA, orderGid),
+        );
+      }),
+    );
+    assert.equal(new Set(concurrentHundred).size, 100);
+
+    const sameOrder = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        markOrderInvoicedWithSnapshot(
+          shopA,
+          "gid://shopify/Order/9001",
+          snapshot(shopA, "gid://shopify/Order/9001"),
+        ),
+      ),
+    );
+    assert.equal(new Set(sameOrder).size, 1);
 
     await prisma.$disconnect();
   });

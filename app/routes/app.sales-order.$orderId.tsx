@@ -124,7 +124,6 @@ import {
 import {
   getCreditNoteMetaByOrderGids,
   getAllCreditNoteOrderGids,
-  getCreditNoteOrderGids,
   ensureCreditNoteDocumentNumbers,
   markOrderCreditNote,
   updateCreditNoteDocumentDetails,
@@ -336,6 +335,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       ? loadIssuedInvoiceDocument(admin, orderGid, {
           shop: session.shop,
           bypassCache,
+          invoiceId: url.searchParams.get("invoiceId"),
         })
       : fetchSalesOrderDocument(admin, orderGid, {
         asCreditNote: isCreditNote,
@@ -834,6 +834,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
         admin,
         shop: session.shop,
         orderGid,
+        allowReplacement: true,
       });
     } catch (error) {
       const status =
@@ -956,25 +957,12 @@ export async function action({ request, params }: ActionFunctionArgs) {
   }
 
   if (intent === "delete-invoice") {
-    const creditNoteGids = await getCreditNoteOrderGids(session.shop, [
-      orderGid,
-    ]);
-    if (creditNoteGids.has(orderGid)) {
-      return Response.json(
-        {
-          ok: false,
-          error:
-            "Delete the credit note first. Invoices with a credit note cannot be deleted.",
-        },
-        { status: 400 },
-      );
-    }
     let deleted: number;
     try {
       deleted = await unmarkOrdersInvoiced(session.shop, [orderGid]);
     } catch (error) {
       const message =
-        error instanceof Error ? error.message : "Failed to delete invoice";
+        error instanceof Error ? error.message : "Failed to archive invoice";
       return Response.json({ ok: false, error: message }, { status: 400 });
     }
     // Lock install/auto paid-order backfill so deleted invoices stay gone.
@@ -2480,7 +2468,12 @@ export default function SalesOrderDocumentPage() {
   }, [canViewCreditNote, data.order.id, navigate]);
 
   const handleSaveAsDraft = useCallback(() => {
-    if (isConverting || isCancelledOrder || alreadyInvoiced || alreadyDraft) {
+    if (
+      isConverting ||
+      isCancelledOrder ||
+      (alreadyInvoiced && !invoiceVoided) ||
+      alreadyDraft
+    ) {
       return;
     }
     convertFetcher.submit({ intent: "save-as-draft" }, { method: "post" });
@@ -2534,24 +2527,6 @@ export default function SalesOrderDocumentPage() {
       return;
     }
     if (!isInvoice) return;
-    if (invoiceVoided) {
-      if (typeof shopify !== "undefined" && shopify.toast) {
-        shopify.toast.show(t("detail.toast.deleteVoided"), {
-          isError: true,
-        });
-      }
-      setDeleteInvoiceOpen(false);
-      return;
-    }
-    if (data.hasCreditNote) {
-      if (typeof shopify !== "undefined" && shopify.toast) {
-        shopify.toast.show(t("detail.toast.deleteCreditFirst"), {
-          isError: true,
-        });
-      }
-      setDeleteInvoiceOpen(false);
-      return;
-    }
     setDeleteInvoiceOpen(false);
     convertFetcher.submit({ intent: "delete-invoice" }, { method: "post" });
   }, [
@@ -2782,7 +2757,7 @@ export default function SalesOrderDocumentPage() {
       ) : null}
       {!isCancelledOrder ? (
         <>
-          {!isIssuedDocument && !alreadyInvoiced ? (
+          {!isIssuedDocument && (!alreadyInvoiced || invoiceVoided) ? (
             <s-button
               slot="secondary-actions"
               loading={

@@ -40,13 +40,23 @@ function draftSeriesEntry(entry: NumberSeriesEntry): NumberSeriesEntry {
 }
 
 async function getLastDraftSequence(shop: string): Promise<number | null> {
+  const { persistRecoveredDocumentFloor } = await import(
+    "./transaction-number.server"
+  );
+  const series = draftSeriesEntry(
+    await loadNumberSeriesEntryForShop(shop, "draft"),
+  );
+  const recovered = await persistRecoveredDocumentFloor(shop, "draft", series);
   const maxRows = await prisma.$queryRaw<Array<{ maxSeq: number | null }>>`
     SELECT MAX(sequence) AS "maxSeq"
     FROM "OrderInvoiceDraftStatus"
     WHERE shop = ${shop}
   `;
   const max = maxRows[0]?.maxSeq;
-  return typeof max === "number" && Number.isFinite(max) ? max : null;
+  const visible = typeof max === "number" && Number.isFinite(max) ? max : null;
+  if (recovered == null) return visible;
+  if (visible == null) return recovered;
+  return Math.max(recovered, visible);
 }
 
 /** Public: last allocated draft sequence for Settings Transaction numbers. */
@@ -448,6 +458,8 @@ export async function unmarkOrdersDraft(
   orderGids: string[],
 ): Promise<number> {
   if (orderGids.length === 0) return 0;
+
+  await getLastDraftSequence(shop);
 
   if (hasDraftDelegate()) {
     try {

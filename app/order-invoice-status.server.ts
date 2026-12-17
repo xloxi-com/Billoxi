@@ -21,10 +21,24 @@ import {
   persistInvoiceNumberHighWater,
   recoverInvoiceNumberHistory,
 } from "./invoice-number-high-water.server";
+import {
+  peekNextDocumentNumber,
+  persistRecoveredDocumentFloor,
+  reserveDocumentNumber,
+} from "./transaction-number.server";
+import {
+  archiveInvoicesForOrders,
+  canIssueReplacementInvoice,
+  loadInvoicesForOrder,
+  markInvoiceCredited,
+  pickCurrentInvoice,
+  pickInvoiceForLegacyLink,
+  type InvoiceLifecycleRow,
+} from "./invoice-lifecycle.server";
 
 type OrderGidRow = { orderGid: string };
-type OrderInvoiceAtRow = { orderGid: string; invoicedAt: Date };
 type OrderInvoiceNumberRow = {
+  id?: string;
   orderGid: string;
   invoicedAt: Date;
   createdAt: Date;
@@ -34,9 +48,13 @@ type OrderInvoiceNumberRow = {
   customerNote: string | null;
   terms: string | null;
   voidedAt: Date | null;
+  archivedAt?: Date | null;
+  replacesInvoiceId?: string | null;
+  lifecycleStatus?: string | null;
 };
 
 export type InvoicedOrderMeta = {
+  id?: string;
   invoicedAt: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -45,6 +63,9 @@ export type InvoicedOrderMeta = {
   customerNote: string | null;
   terms: string | null;
   voidedAt: Date | null;
+  archivedAt?: Date | null;
+  replacesInvoiceId?: string | null;
+  lifecycleStatus?: string | null;
 };
 
 function mapInvoicedMetaRow(row: OrderInvoiceNumberRow): InvoicedOrderMeta {
@@ -57,7 +78,33 @@ function mapInvoicedMetaRow(row: OrderInvoiceNumberRow): InvoicedOrderMeta {
     customerNote: row.customerNote,
     terms: row.terms,
     voidedAt: row.voidedAt ?? null,
+    archivedAt: row.archivedAt ?? null,
+    replacesInvoiceId: row.replacesInvoiceId ?? null,
+    lifecycleStatus: row.lifecycleStatus ?? (row.voidedAt ? "voided" : "issued"),
   };
+}
+
+function pickMetaRow(rows: OrderInvoiceNumberRow[]): OrderInvoiceNumberRow | null {
+  const lifecycleRows = rows.map((row) => ({
+    id: row.id ?? "",
+    shop: "",
+    orderGid: row.orderGid,
+    documentNumber: row.documentNumber,
+    sequence: row.sequence,
+    invoicedAt: row.invoicedAt,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    customerNote: row.customerNote,
+    terms: row.terms,
+    voidedAt: row.voidedAt,
+    archivedAt: row.archivedAt ?? null,
+    replacesInvoiceId: row.replacesInvoiceId ?? null,
+    correctionReason: null,
+    lifecycleStatus: row.lifecycleStatus ?? (row.voidedAt ? "voided" : "issued"),
+  })) satisfies InvoiceLifecycleRow[];
+  const picked = pickCurrentInvoice(lifecycleRows);
+  if (!picked) return null;
+  return rows.find((row) => (row.id ?? "") === picked.id) ?? rows[0] ?? null;
 }
 
 function isMissingVoidedAtColumnError(error: unknown) {
@@ -89,10 +136,17 @@ async function getLastInvoiceSequence(
     series ?? (await loadNumberSeriesEntryForShop(shop, "invoice")),
   );
   const recovered = await recoverInvoiceNumberHistory(shop, entry);
-  if (recovered.lastAllocatedSequence != null) {
-    await persistInvoiceNumberHighWater(shop, recovered.lastAllocatedSequence);
+  const engineLast = await persistRecoveredDocumentFloor(shop, "invoice", entry);
+  const last =
+    recovered.lastAllocatedSequence == null
+      ? engineLast
+      : engineLast == null
+        ? recovered.lastAllocatedSequence
+        : Math.max(recovered.lastAllocatedSequence, engineLast);
+  if (last != null) {
+    await persistInvoiceNumberHighWater(shop, last);
   }
-  return recovered.lastAllocatedSequence;
+  return last;
 }
 
 /** Public: last allocated invoice sequence for Settings next-number preview. */
@@ -137,16 +191,10 @@ async function allocateNextInvoiceNumber(
   series: NumberSeriesEntry,
 ): Promise<{ sequence: number; documentNumber: string }> {
   const entry = invoiceSeriesEntry(series);
-  const last = await getLastInvoiceSequence(shop, entry);
-  const digitWidth = await getMaxInvoiceDigitWidth(shop, entry, last);
-  const sequence = resolveNumberSeriesNextSequence(entry, last);
-  const paddedEntry = {
-    ...entry,
-    startingNumber: widenStartingNumberPad(entry.startingNumber, digitWidth),
-  };
+  const peeked = await peekNextDocumentNumber(shop, "invoice", entry);
   return {
-    sequence,
-    documentNumber: formatNumberSeriesValue(paddedEntry, sequence),
+    sequence: peeked.sequence,
+    documentNumber: peeked.documentNumber,
   };
 }
 
@@ -183,6 +231,8 @@ export async function getInvoicedOrderGids(
     FROM "OrderInvoiceStatus"
     WHERE shop = ${shop}
       AND "orderGid" IN (${Prisma.join(orderGids)})
+      AND "voidedAt" IS NULL
+      AND COALESCE("lifecycleStatus", 'issued') = 'issued'
   `;
   for (const row of rows) marked.add(row.orderGid);
   return marked;
@@ -213,7 +263,7 @@ export async function getInvoicedMetaByOrderGids(
   let rows: OrderInvoiceNumberRow[];
   try {
     rows = await prisma.$queryRaw<OrderInvoiceNumberRow[]>`
-      SELECT "orderGid", "invoicedAt", "createdAt", "updatedAt", "documentNumber", sequence, "customerNote", terms, "voidedAt"
+      SELECT id, "orderGid", "invoicedAt", "createdAt", "updatedAt", "documentNumber", sequence, "customerNote", terms, "voidedAt", "archivedAt", "replacesInvoiceId", "lifecycleStatus"
       FROM "OrderInvoiceStatus"
       WHERE shop = ${shop}
         AND "orderGid" IN (${Prisma.join(orderGids)})
@@ -227,8 +277,15 @@ export async function getInvoicedMetaByOrderGids(
         AND "orderGid" IN (${Prisma.join(orderGids)})
     `;
   }
+  const grouped = new Map<string, OrderInvoiceNumberRow[]>();
   for (const row of rows) {
-    invoiced.set(row.orderGid, mapInvoicedMetaRow(row));
+    const list = grouped.get(row.orderGid) ?? [];
+    list.push(row);
+    grouped.set(row.orderGid, list);
+  }
+  for (const [orderGid, group] of grouped) {
+    const picked = pickMetaRow(group);
+    if (picked) invoiced.set(orderGid, mapInvoicedMetaRow(picked));
   }
   return invoiced;
 }
@@ -241,9 +298,10 @@ export async function getAllInvoicedMeta(
   let rows: OrderInvoiceNumberRow[];
   try {
     rows = await prisma.$queryRaw<OrderInvoiceNumberRow[]>`
-      SELECT "orderGid", "invoicedAt", "createdAt", "updatedAt", "documentNumber", sequence, "customerNote", terms, "voidedAt"
+      SELECT id, "orderGid", "invoicedAt", "createdAt", "updatedAt", "documentNumber", sequence, "customerNote", terms, "voidedAt", "archivedAt", "replacesInvoiceId", "lifecycleStatus"
       FROM "OrderInvoiceStatus"
       WHERE shop = ${shop}
+        AND "archivedAt" IS NULL
       ORDER BY "createdAt" DESC
     `;
   } catch (error) {
@@ -255,8 +313,34 @@ export async function getAllInvoicedMeta(
       ORDER BY "createdAt" DESC
     `;
   }
+  const grouped = new Map<string, OrderInvoiceNumberRow[]>();
   for (const row of rows) {
-    invoiced.set(row.orderGid, mapInvoicedMetaRow(row));
+    const list = grouped.get(row.orderGid) ?? [];
+    list.push(row);
+    grouped.set(row.orderGid, list);
+  }
+  for (const [orderGid, group] of grouped) {
+    const picked = pickMetaRow(group);
+    if (picked) invoiced.set(orderGid, mapInvoicedMetaRow(picked));
+  }
+  return invoiced;
+}
+
+export async function getAllArchivedInvoicedMeta(
+  shop: string,
+): Promise<Map<string, InvoicedOrderMeta>> {
+  const invoiced = new Map<string, InvoicedOrderMeta>();
+  const rows = await prisma.$queryRaw<OrderInvoiceNumberRow[]>`
+    SELECT id, "orderGid", "invoicedAt", "createdAt", "updatedAt", "documentNumber", sequence, "customerNote", terms, "voidedAt", "archivedAt", "replacesInvoiceId", "lifecycleStatus"
+    FROM "OrderInvoiceStatus"
+    WHERE shop = ${shop}
+      AND "archivedAt" IS NOT NULL
+    ORDER BY "createdAt" DESC
+  `;
+  for (const row of rows) {
+    if (!invoiced.has(row.orderGid)) {
+      invoiced.set(row.orderGid, mapInvoicedMetaRow(row));
+    }
   }
   return invoiced;
 }
@@ -267,20 +351,21 @@ export async function getAllInvoicedOrderGids(
 ): Promise<string[]> {
   if (hasInvoiceDelegate()) {
     const rows = await prisma.orderInvoiceStatus.findMany({
-      where: { shop },
+      where: { shop, archivedAt: null },
       select: { orderGid: true },
       orderBy: { createdAt: "desc" },
     });
-    return rows.map((row) => row.orderGid);
+    return [...new Set(rows.map((row) => row.orderGid))];
   }
 
   const rows = await prisma.$queryRaw<OrderGidRow[]>`
     SELECT "orderGid"
     FROM "OrderInvoiceStatus"
     WHERE shop = ${shop}
+      AND "archivedAt" IS NULL
     ORDER BY "createdAt" DESC
   `;
-  return rows.map((row) => row.orderGid);
+  return [...new Set(rows.map((row) => row.orderGid))];
 }
 
 /**
@@ -489,10 +574,7 @@ export async function markOrderInvoiced(shop: string, orderGid: string) {
       CURRENT_TIMESTAMP,
       CURRENT_TIMESTAMP
     )
-    ON CONFLICT (shop, "orderGid")
-    DO UPDATE SET
-      "invoicedAt" = CURRENT_TIMESTAMP,
-      "updatedAt" = CURRENT_TIMESTAMP
+    ON CONFLICT ("shop", "documentNumber") DO NOTHING
   `;
 
   // If conflict row already existed without a number, assign now.
@@ -533,13 +615,20 @@ export async function markOrderInvoicedWithSnapshot(
     shop: string;
     orderGid: string;
   },
+  options?: {
+    allowReplacement?: boolean;
+    correctionReason?: string;
+  },
 ): Promise<string> {
   if (snapshot.shop !== shop || snapshot.orderGid !== orderGid) {
     throw new Error("Invoice snapshot tenant does not match the issuing shop.");
   }
 
-  const series = await loadNumberSeriesEntryForShop(shop, "invoice");
+  const series = invoiceSeriesEntry(
+    await loadNumberSeriesEntryForShop(shop, "invoice"),
+  );
   const payload = JSON.stringify(snapshot);
+  const allowReplacement = options?.allowReplacement === true;
 
   for (let attempt = 0; attempt < 8; attempt += 1) {
     try {
@@ -549,103 +638,113 @@ export async function markOrderInvoicedWithSnapshot(
         `;
 
         const existing = await tx.$queryRaw<
-          Array<{ documentNumber: string | null }>
+          Array<{
+            id: string;
+            documentNumber: string | null;
+            voidedAt: Date | null;
+            lifecycleStatus: string | null;
+          }>
         >`
-          SELECT "documentNumber"
+          SELECT id, "documentNumber", "voidedAt", "lifecycleStatus"
           FROM "OrderInvoiceStatus"
           WHERE shop = ${shop}
             AND "orderGid" = ${orderGid}
+          ORDER BY "invoicedAt" ASC
           FOR UPDATE
         `;
 
-        if (existing[0]?.documentNumber) {
+        const active = existing.find(
+          (row) =>
+            !row.voidedAt &&
+            (row.lifecycleStatus || "issued") === "issued" &&
+            row.documentNumber,
+        );
+        if (active?.documentNumber) {
           return {
-            documentNumber: existing[0].documentNumber,
+            documentNumber: active.documentNumber,
             sequence: null as number | null,
             created: false,
           };
         }
 
-        const allocated = await allocateNextInvoiceNumber(shop, series);
+        const historical = existing.filter((row) => row.documentNumber);
+        if (historical.length > 0 && !allowReplacement) {
+          return {
+            documentNumber: historical[historical.length - 1]!.documentNumber!,
+            sequence: null,
+            created: false,
+          };
+        }
 
-        if (existing[0]) {
-          const updated = await tx.$executeRaw`
-            UPDATE "OrderInvoiceStatus"
-            SET
-              sequence = ${allocated.sequence},
-              "documentNumber" = ${allocated.documentNumber},
-              "financialSnapshot" = ${payload}::jsonb,
-              "snapshotCapturedAt" = CURRENT_TIMESTAMP,
-              "updatedAt" = CURRENT_TIMESTAMP
-            WHERE shop = ${shop}
-              AND "orderGid" = ${orderGid}
-              AND "documentNumber" IS NULL
-              AND "financialSnapshot" IS NULL
-          `;
-          if (Number(updated) === 0) {
-            const raced = await tx.$queryRaw<
-              Array<{ documentNumber: string | null }>
-            >`
-              SELECT "documentNumber"
-              FROM "OrderInvoiceStatus"
+        if (historical.length > 0 && allowReplacement) {
+          const activeBilling = existing.find(
+            (row) =>
+              !row.voidedAt && (row.lifecycleStatus || "issued") === "issued",
+          );
+          if (activeBilling) {
+            const creditRows = await tx.$queryRaw<Array<{ id: string }>>`
+              SELECT id
+              FROM "OrderCreditNoteStatus"
               WHERE shop = ${shop}
                 AND "orderGid" = ${orderGid}
+                AND "voidedAt" IS NULL
               LIMIT 1
             `;
-            if (raced[0]?.documentNumber) {
-              return {
-                documentNumber: raced[0].documentNumber,
-                sequence: null,
-                created: false,
-              };
+            if (!creditRows[0]) {
+              throw new Error(
+                "This sales order already has an active invoice. Void or credit the invoice before converting again.",
+              );
             }
-            throw new Error("Invoice snapshot could not be saved.");
+            await tx.$executeRaw`
+              UPDATE "OrderInvoiceStatus"
+              SET
+                "lifecycleStatus" = 'credited',
+                "updatedAt" = CURRENT_TIMESTAMP
+              WHERE shop = ${shop}
+                AND id = ${activeBilling.id}
+            `;
           }
-        } else {
-          await tx.$executeRaw`
-            INSERT INTO "OrderInvoiceStatus" (
-              id, shop, "orderGid", "invoicedAt", sequence, "documentNumber",
-              "financialSnapshot", "snapshotCapturedAt", "createdAt", "updatedAt"
-            )
-            VALUES (
-              ${randomUUID()},
-              ${shop},
-              ${orderGid},
-              CURRENT_TIMESTAMP,
-              ${allocated.sequence},
-              ${allocated.documentNumber},
-              ${payload}::jsonb,
-              CURRENT_TIMESTAMP,
-              CURRENT_TIMESTAMP,
-              CURRENT_TIMESTAMP
-            )
-          `;
         }
 
-        const highWaterReady = await tx.$queryRaw<Array<{ ready: boolean }>>`
-          SELECT to_regclass('public."InvoiceNumberHighWater"') IS NOT NULL AS ready
+        const invoiceId = randomUUID();
+        const allocated = await reserveDocumentNumber(tx, {
+          shop,
+          documentType: "invoice",
+          entry: series,
+          documentId: invoiceId,
+          orderGid,
+          lifecycleStatus: "issued",
+        });
+
+        const replacesInvoiceId =
+          historical.length > 0
+            ? historical[historical.length - 1]!.id
+            : null;
+
+        await tx.$executeRaw`
+          INSERT INTO "OrderInvoiceStatus" (
+            id, shop, "orderGid", "invoicedAt", sequence, "documentNumber",
+            "financialSnapshot", "snapshotCapturedAt", "lifecycleStatus",
+            "seriesKey", "replacesInvoiceId", "correctionReason",
+            "createdAt", "updatedAt"
+          )
+          VALUES (
+            ${invoiceId},
+            ${shop},
+            ${orderGid},
+            CURRENT_TIMESTAMP,
+            ${allocated.sequence},
+            ${allocated.documentNumber},
+            ${payload}::jsonb,
+            CURRENT_TIMESTAMP,
+            'issued',
+            ${allocated.seriesKey},
+            ${replacesInvoiceId},
+            ${options?.correctionReason ?? null},
+            CURRENT_TIMESTAMP,
+            CURRENT_TIMESTAMP
+          )
         `;
-        if (highWaterReady[0]?.ready) {
-          await tx.$executeRaw`
-            INSERT INTO "InvoiceNumberHighWater" (
-              id, shop, "lastAllocatedSequence", "createdAt", "updatedAt"
-            )
-            VALUES (
-              ${randomUUID()},
-              ${shop},
-              ${allocated.sequence},
-              CURRENT_TIMESTAMP,
-              CURRENT_TIMESTAMP
-            )
-            ON CONFLICT (shop) DO UPDATE
-            SET
-              "lastAllocatedSequence" = GREATEST(
-                "InvoiceNumberHighWater"."lastAllocatedSequence",
-                EXCLUDED."lastAllocatedSequence"
-              ),
-              "updatedAt" = CURRENT_TIMESTAMP
-          `;
-        }
 
         return {
           documentNumber: allocated.documentNumber,
@@ -670,40 +769,55 @@ export async function markOrderInvoicedWithSnapshot(
 }
 
 const ISSUED_INVOICE_DELETE_BLOCKED =
-  "Issued invoices cannot be deleted. Void the invoice to keep its number, financial snapshot, and audit history.";
+  "Issued invoices are archived, not destroyed. Their number, financial snapshot, and audit history stay on record.";
 
 /** Clear invoiced flags (e.g. after fixing false positives from sales-order print). */
 export async function clearAllOrderInvoiceStatuses() {
   throw new Error(ISSUED_INVOICE_DELETE_BLOCKED);
 }
 
-/** Remove invoice records for the given orders (Shopify order is kept). */
+/** Archive issued invoices. Drafts are deleted separately. Numbers are never reused. */
 export async function unmarkOrdersInvoiced(shop: string, orderGids: string[]) {
   const gids = orderGids.map((gid) => gid.trim()).filter(Boolean);
   if (gids.length === 0) return 0;
-
-  const meta = await getInvoicedMetaByOrderGids(shop, gids);
-  if ([...meta.values()].some((row) => row.voidedAt)) {
-    throw new Error("Voided invoices cannot be deleted.");
+  const results = await archiveInvoicesForOrders(shop, gids);
+  const archived = results.filter((row) => row.ok).length;
+  if (archived === 0) {
+    throw new Error(results[0]?.error || "Invoice could not be archived.");
   }
-
-  throw new Error(ISSUED_INVOICE_DELETE_BLOCKED);
+  return archived;
 }
 
-/** Soft-void invoices (keeps history; Voided badge; cannot be deleted). */
+export async function unmarkOrdersInvoicedDetailed(
+  shop: string,
+  orderGids: string[],
+) {
+  return archiveInvoicesForOrders(
+    shop,
+    orderGids.map((gid) => gid.trim()).filter(Boolean),
+  );
+}
+
+/** Soft-void invoices (keeps history and number). */
 export async function voidOrdersInvoice(shop: string, orderGids: string[]) {
   const gids = orderGids.map((gid) => gid.trim()).filter(Boolean);
   if (gids.length === 0) return 0;
 
   await prisma.$executeRaw`
     UPDATE "OrderInvoiceStatus"
-    SET "voidedAt" = CURRENT_TIMESTAMP, "updatedAt" = CURRENT_TIMESTAMP
+    SET
+      "voidedAt" = CURRENT_TIMESTAMP,
+      "lifecycleStatus" = 'voided',
+      "updatedAt" = CURRENT_TIMESTAMP
     WHERE shop = ${shop}
       AND "orderGid" IN (${Prisma.join(gids)})
       AND "voidedAt" IS NULL
+      AND COALESCE("lifecycleStatus", 'issued') = 'issued'
   `;
   return gids.length;
 }
+
+export { canIssueReplacementInvoice, loadInvoicesForOrder, markInvoiceCredited, pickInvoiceForLegacyLink };
 
 export type UpdateInvoiceDetailsInput = {
   documentNumber: string;

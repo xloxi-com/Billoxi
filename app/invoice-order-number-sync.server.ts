@@ -345,11 +345,7 @@ async function upsertInvoiceNumber(
       CURRENT_TIMESTAMP,
       CURRENT_TIMESTAMP
     )
-    ON CONFLICT (shop, "orderGid") DO UPDATE
-    SET
-      sequence = EXCLUDED.sequence,
-      "documentNumber" = EXCLUDED."documentNumber",
-      "updatedAt" = CURRENT_TIMESTAMP
+    ON CONFLICT ("shop", "documentNumber") DO NOTHING
   `;
 }
 
@@ -399,19 +395,7 @@ async function upsertInvoiceNumberWithSnapshot(
         CURRENT_TIMESTAMP,
         CURRENT_TIMESTAMP
       )
-      ON CONFLICT (shop, "orderGid") DO UPDATE
-      SET
-        sequence = EXCLUDED.sequence,
-        "documentNumber" = EXCLUDED."documentNumber",
-        "financialSnapshot" = COALESCE(
-          "OrderInvoiceStatus"."financialSnapshot",
-          EXCLUDED."financialSnapshot"
-        ),
-        "snapshotCapturedAt" = COALESCE(
-          "OrderInvoiceStatus"."snapshotCapturedAt",
-          EXCLUDED."snapshotCapturedAt"
-        ),
-        "updatedAt" = CURRENT_TIMESTAMP
+      ON CONFLICT ("shop", "documentNumber") DO NOTHING
     `;
   });
 }

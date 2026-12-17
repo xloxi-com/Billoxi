@@ -50,7 +50,26 @@ export async function getLastAllocatedSequence(
     orderBy: { sequence: "desc" },
     select: { sequence: true },
   });
-  return last?.sequence ?? null;
+  const visible = last?.sequence ?? null;
+  try {
+    const { persistRecoveredDocumentFloor } = await import(
+      "./transaction-number.server"
+    );
+    const { loadNumberSeriesEntryForShop } = await import(
+      "./shop-settings.server"
+    );
+    const series = await loadNumberSeriesEntryForShop(shop, "sales-order");
+    const recovered = await persistRecoveredDocumentFloor(
+      shop,
+      "sales-order",
+      series,
+    );
+    if (recovered == null) return visible;
+    if (visible == null) return recovered;
+    return Math.max(recovered, visible);
+  } catch {
+    return visible;
+  }
 }
 
 /** True after merchant Sync. Before that, list must not allocate history out of order. */

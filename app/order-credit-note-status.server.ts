@@ -56,13 +56,27 @@ function creditNoteSeriesEntry(entry: NumberSeriesEntry): NumberSeriesEntry {
 }
 
 async function getLastCreditNoteSequence(shop: string): Promise<number | null> {
+  const { persistRecoveredDocumentFloor } = await import(
+    "./transaction-number.server"
+  );
+  const series = creditNoteSeriesEntry(
+    await loadNumberSeriesEntryForShop(shop, "credit-note"),
+  );
+  const recovered = await persistRecoveredDocumentFloor(
+    shop,
+    "credit-note",
+    series,
+  );
   const maxRows = await prisma.$queryRaw<Array<{ maxSeq: number | null }>>`
     SELECT MAX(sequence) AS "maxSeq"
     FROM "OrderCreditNoteStatus"
     WHERE shop = ${shop}
   `;
   const max = maxRows[0]?.maxSeq;
-  return typeof max === "number" && Number.isFinite(max) ? max : null;
+  const visible = typeof max === "number" && Number.isFinite(max) ? max : null;
+  if (recovered == null) return visible;
+  if (visible == null) return recovered;
+  return Math.max(recovered, visible);
 }
 
 async function allocateNextCreditNoteNumber(
@@ -372,6 +386,12 @@ export async function ensureCreditNoteDocumentNumbers(
   return numbers;
 }
 
+export async function getLastCreditNoteAllocatedSequence(
+  shop: string,
+): Promise<number | null> {
+  return getLastCreditNoteSequence(shop);
+}
+
 /** Mark a Shopify order / invoice as credit-note created (idempotent). */
 export async function markOrderCreditNote(
   shop: string,
@@ -465,6 +485,10 @@ export async function markOrderCreditNote(
           )
         `;
         await raiseNumberSeriesNextSequence(shop, "credit-note", sequence + 1);
+        const { markInvoiceCredited } = await import(
+          "./order-invoice-status.server"
+        );
+        await markInvoiceCredited(shop, orderGid).catch(() => {});
         return documentNumber;
       } catch (error) {
         const isUnique =
@@ -494,10 +518,6 @@ export async function markOrderCreditNote(
           CURRENT_TIMESTAMP,
           CURRENT_TIMESTAMP
         )
-        ON CONFLICT (shop, "orderGid")
-        DO UPDATE SET
-          "convertedAt" = CURRENT_TIMESTAMP,
-          "updatedAt" = CURRENT_TIMESTAMP
       `;
     } catch {
       throw error;

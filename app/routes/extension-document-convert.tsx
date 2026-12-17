@@ -98,6 +98,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
         admin,
         shop: session.shop,
         orderGid,
+        allowReplacement: true,
       });
     } else if (documentKind === "packing-slip") {
       await markOrderPackingSlip(session.shop, orderGid);

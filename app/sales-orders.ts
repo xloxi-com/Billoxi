@@ -27,6 +27,7 @@ export const INVOICE_LIST_VIEWS = [
   { id: "paid", label: "Paid", payment: "paid" },
   { id: "voided", label: "Voided", payment: "voided" },
   { id: "refunded", label: "Refunded", payment: "refunded" },
+  { id: "archived", label: "Archived", payment: "" },
 ] as const;
 
 /** Draft list tabs — Shopify DraftOrder status filters. */

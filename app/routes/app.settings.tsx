@@ -91,6 +91,9 @@ import {
 } from "../order-invoice-status.server";
 import { getLastDraftAllocatedSequence } from "../order-invoice-draft-status.server";
 import { getLastReturnAllocatedSequence } from "../order-return-status.server";
+import { getLastCreditNoteAllocatedSequence } from "../order-credit-note-status.server";
+import { getLastPackingSlipAllocatedSequence } from "../order-packing-slip-status.server";
+import { validateSeriesSettingsAgainstFloor } from "../transaction-number.server";
 import {
   GMAIL_SMTP_PRESET,
   WEBMAIL_SMTP_PRESET,
@@ -478,6 +481,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
     lastInvoiceSequence,
     lastDraftSequence,
     lastReturnSequence,
+    lastCreditNoteSequence,
+    lastPackingSlipSequence,
     invoiceDigitWidth,
     savedAdminLanguage,
   ] = await Promise.all([
@@ -494,6 +499,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
     getLastInvoiceAllocatedSequence(session.shop),
     getLastDraftAllocatedSequence(session.shop),
     getLastReturnAllocatedSequence(session.shop),
+    getLastCreditNoteAllocatedSequence(session.shop),
+    getLastPackingSlipAllocatedSequence(session.shop),
     getInvoiceNumberDigitWidth(session.shop),
     loadAdminLanguage(session.shop),
   ]);
@@ -505,8 +512,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
     invoice: lastInvoiceSequence,
     draft: lastDraftSequence,
     return: lastReturnSequence,
-    "credit-note": null,
-    "packing-slip": null,
+    "credit-note": lastCreditNoteSequence,
+    "packing-slip": lastPackingSlipSequence,
   };
   return {
     storeDetails,
@@ -877,6 +884,32 @@ export async function action({ request }: ActionFunctionArgs) {
       );
     }
 
+    for (const module of NUMBER_SERIES_MODULES) {
+      if (module.id === "invoice" || module.id === "sales-order") continue;
+      const floorError = await validateSeriesSettingsAgainstFloor({
+        shop: session.shop,
+        documentType: module.id,
+        entry: numberSeries[module.id],
+      });
+      if (floorError) {
+        return Response.json(
+          { saved: false, error: floorError },
+          { status: 400 },
+        );
+      }
+    }
+    const invoiceFloorError = await validateSeriesSettingsAgainstFloor({
+      shop: session.shop,
+      documentType: "invoice",
+      entry: numberSeries.invoice,
+    });
+    if (invoiceFloorError) {
+      return Response.json(
+        { saved: false, error: invoiceFloorError },
+        { status: 400 },
+      );
+    }
+
     const saved = await saveNumberSeriesForShop(session.shop, numberSeries);
     await syncNumberCounter(
       session.shop,
@@ -889,12 +922,16 @@ export async function action({ request }: ActionFunctionArgs) {
       lastInvoiceSequence,
       lastDraftSequence,
       lastReturnSequence,
+      lastCreditNoteSequence,
+      lastPackingSlipSequence,
       invoiceDigitWidth,
     ] = await Promise.all([
       getLastAllocatedSequence(session.shop),
       getLastInvoiceAllocatedSequence(session.shop),
       getLastDraftAllocatedSequence(session.shop),
       getLastReturnAllocatedSequence(session.shop),
+      getLastCreditNoteAllocatedSequence(session.shop),
+      getLastPackingSlipAllocatedSequence(session.shop),
       getInvoiceNumberDigitWidth(session.shop),
     ]);
     return {
@@ -907,8 +944,8 @@ export async function action({ request }: ActionFunctionArgs) {
         invoice: lastInvoiceSequence,
         draft: lastDraftSequence,
         return: lastReturnSequence,
-        "credit-note": null,
-        "packing-slip": null,
+        "credit-note": lastCreditNoteSequence,
+        "packing-slip": lastPackingSlipSequence,
       } satisfies Record<NumberSeriesModuleId, number | null>,
       invoiceDigitWidth,
     };
@@ -2671,11 +2708,20 @@ export default function SettingsPage() {
                           </InlineStack>
 
                           <DataTable
-                            columnContentTypes={["text", "text", "text", "text"]}
+                            columnContentTypes={[
+                              "text",
+                              "text",
+                              "text",
+                              "text",
+                              "text",
+                              "text",
+                            ]}
                             headings={[
                               settingsT(language, "set.colModule"),
                               settingsT(language, "set.colPrefix"),
                               settingsT(language, "set.colStarting"),
+                              "Last allocated",
+                              "Next number",
                               settingsT(language, "set.colPreview"),
                             ]}
                             rows={NUMBER_SERIES_MODULES.map((module) => {
@@ -2714,6 +2760,13 @@ export default function SettingsPage() {
                                 ) : (
                                   entry.startingNumber
                                 ),
+                                lastAllocatedByModule[module.id] == null
+                                  ? "—"
+                                  : formatNumberSeriesValue(
+                                      entry,
+                                      lastAllocatedByModule[module.id]!,
+                                    ),
+                                previewForModule(module.id),
                                 isEditingSeries ? (
                                   <TextField
                                     key={`preview-${module.id}`}

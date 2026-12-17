@@ -36,16 +36,36 @@ function packingSlipSeriesEntry(entry: NumberSeriesEntry): NumberSeriesEntry {
   });
 }
 
+export async function getLastPackingSlipAllocatedSequence(
+  shop: string,
+): Promise<number | null> {
+  return getLastPackingSlipSequence(shop);
+}
+
 async function getLastPackingSlipSequence(
   shop: string,
 ): Promise<number | null> {
+  const { persistRecoveredDocumentFloor } = await import(
+    "./transaction-number.server"
+  );
+  const series = packingSlipSeriesEntry(
+    await loadNumberSeriesEntryForShop(shop, "packing-slip"),
+  );
+  const recovered = await persistRecoveredDocumentFloor(
+    shop,
+    "packing-slip",
+    series,
+  );
   const maxRows = await prisma.$queryRaw<Array<{ maxSeq: number | null }>>`
     SELECT MAX(sequence) AS "maxSeq"
     FROM "OrderPackingSlipStatus"
     WHERE shop = ${shop}
   `;
   const max = maxRows[0]?.maxSeq;
-  return typeof max === "number" && Number.isFinite(max) ? max : null;
+  const visible = typeof max === "number" && Number.isFinite(max) ? max : null;
+  if (recovered == null) return visible;
+  if (visible == null) return recovered;
+  return Math.max(recovered, visible);
 }
 
 async function getMaxPackingSlipDigitWidth(

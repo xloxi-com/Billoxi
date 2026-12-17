@@ -107,7 +107,7 @@ describe("invoice numbering protection", () => {
     assert.equal(nextSafeInvoiceSequence(last, "000001", 3), 3);
     const status = readFileSync("app/order-invoice-status.server.ts", "utf8");
     assert.match(status, /voidOrdersInvoice/);
-    assert.match(status, /Issued invoices cannot be deleted/);
+    assert.match(status, /archiveInvoicesForOrders/);
   });
 
   it("3 legacy invoice record missing but event history exists", () => {
@@ -260,7 +260,7 @@ describe("invoice numbering protection", () => {
     const draft = readFileSync("app/order-invoice-draft-status.server.ts", "utf8");
     const issued = readFileSync("app/order-invoice-status.server.ts", "utf8");
     assert.match(draft, /export async function unmarkOrdersDraft/);
-    assert.match(issued, /Issued invoices cannot be deleted/);
+    assert.match(issued, /archiveInvoicesForOrders/);
     assert.doesNotMatch(draft, /InvoiceNumberHighWater/);
   });
 

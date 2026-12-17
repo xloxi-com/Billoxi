@@ -120,16 +120,22 @@ model OrderInvoiceStatus {
   customerNote   String?
   terms          String?
   voidedAt       DateTime?
+  /// Removed from the active invoice list. Record, number, and snapshot stay.
+  archivedAt     DateTime?
+  /// Previous invoice this replacement was issued against.
+  replacesInvoiceId String?
+  correctionReason String?
+  lifecycleStatus String   @default("issued")
+  seriesKey      String?
   /// Immutable financial snapshot captured when this invoice was issued.
   financialSnapshot Json?
   snapshotCapturedAt DateTime?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
-  @@unique([shop, orderGid])
-  @@unique([shop, sequence])
   @@unique([shop, documentNumber])
   @@index([shop])
+  @@index([shop, orderGid])
 }
 
 /// Durable invoice sequence high-water mark. Survives invoice deletion/void.
@@ -139,6 +145,39 @@ model InvoiceNumberHighWater {
   lastAllocatedSequence Int
   createdAt             DateTime @default(now())
   updatedAt             DateTime @updatedAt
+}
+
+/// Per shop, document type, and prefix/suffix series high-water mark.
+model DocumentNumberHighWater {
+  id                    String   @id @default(cuid())
+  shop                  String
+  documentType          String
+  seriesKey             String
+  lastAllocatedSequence Int
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@unique([shop, documentType, seriesKey])
+  @@index([shop, documentType])
+}
+
+/// Permanent allocation history. Numbers are never reused after commit.
+model DocumentNumberReservation {
+  id              String   @id @default(cuid())
+  shop            String
+  documentType    String
+  seriesKey       String
+  sequence        Int
+  documentNumber  String
+  documentId      String?
+  orderGid        String?
+  lifecycleStatus String
+  allocatedAt     DateTime @default(now())
+
+  @@unique([shop, documentType, documentNumber])
+  @@unique([shop, documentType, seriesKey, sequence])
+  @@index([shop, documentType])
+  @@index([documentId])
 }
 
 /** Draft invoices — separate from issued OrderInvoiceStatus. */
@@ -206,13 +245,16 @@ model OrderCreditNoteStatus {
   /** Deprecated — unused; kept for existing DBs. */
   creditAmount   String?
   voidedAt       DateTime?
+  /// Invoice this credit note belongs to. Historical invoices keep their own notes.
+  invoiceId      String?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
-  @@unique([shop, orderGid])
   @@unique([shop, sequence])
   @@unique([shop, documentNumber])
   @@index([shop])
+  @@index([shop, orderGid])
+  @@index([invoiceId])
 }
 
 /** Per-shop calendar-month counters for home Analytics. */

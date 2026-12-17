@@ -410,7 +410,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     );
 
     const [order, template, invoiceMeta] = await Promise.all([
-      loadIssuedInvoiceDocument(admin, orderGid, { shop: session.shop }),
+      loadIssuedInvoiceDocument(admin, orderGid, {
+        shop: session.shop,
+        invoiceId: url.searchParams.get("invoiceId"),
+      }),
       loadDocumentTemplateSettings(session.shop, "invoice", templateId, admin),
       getInvoicedMetaByOrderGids(session.shop, [orderGid]),
     ]);

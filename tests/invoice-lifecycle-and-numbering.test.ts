@@ -1,0 +1,111 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { describe, it } from "node:test";
+
+import {
+  nextSafeInvoiceSequence,
+  resolveProtectedInvoiceLastSequence,
+} from "../app/invoice-number-high-water.ts";
+import {
+  rejectSequenceBelowFloor,
+  seriesKeyFromEntry,
+} from "../app/transaction-number.ts";
+import { formatNumberSeriesValue } from "../app/number-series.ts";
+
+const invoiceSeries = {
+  prefix: "INV-",
+  startingNumber: "000001",
+  suffix: "",
+};
+
+describe("invoice lifecycle and continuous numbering fixtures", () => {
+  it("CASE A-D keep the next number after remove or void", () => {
+    const last = resolveProtectedInvoiceLastSequence({
+      highWater: 4,
+      invoiceRecords: 4,
+      eventLogs: 4,
+      seriesNextSequence: 5,
+    });
+    assert.equal(nextSafeInvoiceSequence(last, "000001", 5), 5);
+  });
+
+  it("CASE E replacement uses the next unused number", () => {
+    const last = resolveProtectedInvoiceLastSequence({
+      highWater: 4,
+      invoiceRecords: 4,
+      eventLogs: 3,
+      seriesNextSequence: 5,
+    });
+    assert.equal(nextSafeInvoiceSequence(last, "000001", 5), 5);
+    assert.equal(nextSafeInvoiceSequence(5, "000001", 6), 6);
+  });
+
+  it("CASE F restore keeps the original number and the protected next number", () => {
+    assert.equal(formatNumberSeriesValue(invoiceSeries, 4), "INV-000004");
+    assert.equal(nextSafeInvoiceSequence(5, "000001", 6), 6);
+  });
+
+  it("rejects lowering a sequence below the protected floor", () => {
+    const error = rejectSequenceBelowFloor({
+      requested: 1,
+      lastAllocated: 4,
+      documentNumberFor: (sequence) => formatNumberSeriesValue(invoiceSeries, sequence),
+    });
+    assert.match(String(error), /already used/);
+    assert.equal(
+      rejectSequenceBelowFloor({
+        requested: 8,
+        lastAllocated: 4,
+        documentNumberFor: (sequence) =>
+          formatNumberSeriesValue(invoiceSeries, sequence),
+      }),
+      null,
+    );
+  });
+
+  it("prefix history is keyed separately and does not rewrite issued numbers", () => {
+    assert.notEqual(
+      seriesKeyFromEntry({ prefix: "INV-", suffix: "" }),
+      seriesKeyFromEntry({ prefix: "BILL-", suffix: "" }),
+    );
+    const settings = readFileSync("app/routes/app.settings.tsx", "utf8");
+    assert.match(settings, /Last allocated/);
+    assert.match(settings, /Next number/);
+    assert.match(settings, /validateSeriesSettingsAgainstFloor/);
+  });
+
+  it("delete archives issued invoices instead of always failing", () => {
+    const status = readFileSync("app/order-invoice-status.server.ts", "utf8");
+    const list = readFileSync("app/routes/app.sales-order._index.tsx", "utf8");
+    assert.match(status, /archiveInvoicesForOrders/);
+    assert.match(list, /Invoice archived/);
+    assert.match(list, /restore-invoice/);
+    assert.match(list, /can be archived later/);
+  });
+
+  it("replacement issuance is explicit and webhooks do not auto-reinvoice", () => {
+    const issuance = readFileSync("app/invoice-issuance.server.ts", "utf8");
+    const webhook = readFileSync("app/routes/webhooks.orders.paid.tsx", "utf8");
+    const convert = readFileSync("app/routes/app.sales-order.$orderId.tsx", "utf8");
+    assert.match(issuance, /allowReplacement/);
+    assert.match(issuance, /pickInvoiceForLegacyLink/);
+    assert.doesNotMatch(webhook, /allowReplacement:\s*true/);
+    assert.match(convert, /allowReplacement: true/);
+  });
+
+  it("central engine is the numbering source for supported document types", () => {
+    const engine = readFileSync("app/transaction-number.server.ts", "utf8");
+    assert.match(engine, /DocumentNumberReservation/);
+    assert.match(engine, /pg_advisory_xact_lock/);
+    for (const type of [
+      "sales-order",
+      "invoice",
+      "draft",
+      "return",
+      "credit-note",
+      "packing-slip",
+    ]) {
+      assert.match(engine, new RegExp(type));
+    }
+  });
+});

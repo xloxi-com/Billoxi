@@ -670,6 +670,8 @@ export function adminListTabLabel(
       return adminT(language, "list.tabOpen");
     case "refunded":
       return adminT(language, "list.tabRefunded");
+    case "archived":
+      return "Archived";
     case "invoice_sent":
       return adminT(language, "list.tabInvoiceSent");
     case "completed":

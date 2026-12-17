@@ -11,9 +11,13 @@ import {
   loadInvoiceFinancialSnapshots,
 } from "./invoice-snapshot.server";
 import {
+  canIssueReplacementInvoice,
   getInvoicedMetaByOrderGids,
+  loadInvoicesForOrder,
   markOrderInvoicedWithSnapshot,
+  pickInvoiceForLegacyLink,
 } from "./order-invoice-status.server";
+import { loadInvoiceById } from "./invoice-lifecycle.server";
 import { invalidateSalesOrdersCache } from "./sales-orders.server";
 import type { SalesOrderDocumentData } from "./sales-order-document";
 
@@ -54,6 +58,8 @@ export async function issueInvoiceFromCurrentSalesOrder(args: {
   admin: AdminClient;
   shop: string;
   orderGid: string;
+  allowReplacement?: boolean;
+  correctionReason?: string;
 }): Promise<string> {
   const key = issuanceKey(args.shop, args.orderGid);
   const existingFlight = issuanceInFlight.get(key);
@@ -70,6 +76,8 @@ async function issueInvoiceFromCurrentSalesOrderOnce(args: {
   admin: AdminClient;
   shop: string;
   orderGid: string;
+  allowReplacement?: boolean;
+  correctionReason?: string;
 }): Promise<string> {
   const shop = args.shop.trim();
   const orderGid = args.orderGid.trim();
@@ -81,16 +89,37 @@ async function issueInvoiceFromCurrentSalesOrderOnce(args: {
     );
   }
 
+  const history = await loadInvoicesForOrder(shop, orderGid);
   const existingMeta = await getInvoicedMetaByOrderGids(shop, [orderGid]);
   const existing = existingMeta.get(orderGid);
-  const existingSnapshot = await loadInvoiceFinancialSnapshot(shop, orderGid);
-  if (existing?.documentNumber && existingSnapshot) {
+  const existingSnapshot = await loadInvoiceFinancialSnapshot(
+    shop,
+    orderGid,
+    existing?.id,
+  );
+  const replacement = await canIssueReplacementInvoice(shop, orderGid);
+  const wantsReplacement =
+    args.allowReplacement === true && history.length > 0 && replacement.allowed;
+
+  if (!wantsReplacement && existing?.documentNumber && existingSnapshot) {
     return existing.documentNumber;
   }
-  if (existing?.documentNumber && !existingSnapshot) {
+  if (!wantsReplacement && existing?.documentNumber && !existingSnapshot) {
     // Issued before snapshot support, or snapshot storage is not migrated yet.
     // Do not rebuild historical invoices from the current Shopify order.
     return existing.documentNumber;
+  }
+  if (history.length > 0 && !replacement.allowed) {
+    if (existing?.documentNumber) return existing.documentNumber;
+    throw new InvoiceIssuanceError("replacement-blocked", replacement.reason, 409);
+  }
+  if (history.length > 0 && !args.allowReplacement) {
+    if (existing?.documentNumber) return existing.documentNumber;
+    throw new InvoiceIssuanceError(
+      "replacement-requires-authorization",
+      "A replacement invoice must be issued explicitly after the original invoice is voided or credited.",
+      409,
+    );
   }
 
   if (!(await invoiceSnapshotStoreReady())) {
@@ -127,6 +156,12 @@ async function issueInvoiceFromCurrentSalesOrderOnce(args: {
     shop,
     orderGid,
     snapshot,
+    {
+      allowReplacement: wantsReplacement,
+      correctionReason:
+        args.correctionReason ||
+        (wantsReplacement ? replacement.reason : undefined),
+    },
   );
   if (!documentNumber) {
     throw new InvoiceIssuanceError(
@@ -136,7 +171,12 @@ async function issueInvoiceFromCurrentSalesOrderOnce(args: {
     );
   }
 
-  const stored = await loadInvoiceFinancialSnapshot(shop, orderGid);
+  const issuedMeta = await getInvoicedMetaByOrderGids(shop, [orderGid]);
+  const stored = await loadInvoiceFinancialSnapshot(
+    shop,
+    orderGid,
+    issuedMeta.get(orderGid)?.id,
+  );
   if (!stored) {
     const racedMeta = await getInvoicedMetaByOrderGids(shop, [orderGid]);
     const raced = racedMeta.get(orderGid);
@@ -158,9 +198,20 @@ async function issueInvoiceFromCurrentSalesOrderOnce(args: {
 export async function loadIssuedInvoiceDocument(
   admin: AdminClient,
   orderGid: string,
-  options: { shop: string; bypassCache?: boolean },
+  options: { shop: string; bypassCache?: boolean; invoiceId?: string | null },
 ): Promise<SalesOrderDocumentData | null> {
-  const snapshot = await loadInvoiceFinancialSnapshot(options.shop, orderGid);
+  const history = await loadInvoicesForOrder(options.shop, orderGid);
+  const requested = options.invoiceId
+    ? await loadInvoiceById(options.shop, options.invoiceId)
+    : pickInvoiceForLegacyLink(history);
+  if (options.invoiceId && (!requested || requested.orderGid !== orderGid)) {
+    return null;
+  }
+  const snapshot = await loadInvoiceFinancialSnapshot(
+    options.shop,
+    orderGid,
+    requested?.id,
+  );
   if (!snapshot) {
     return fetchSalesOrderDocument(admin, orderGid, {
       shop: options.shop,
