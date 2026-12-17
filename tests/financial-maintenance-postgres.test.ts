@@ -73,7 +73,9 @@ describe("isolated postgres financial maintenance", { skip: !isolated }, () => {
     };
 
     await cleanup();
+    await setFinancialMaintenanceMode("normal");
 
+    try {
     const other = new PrismaClient({
       datasources: { db: { url: process.env.DATABASE_URL } },
     });
@@ -354,5 +356,8 @@ describe("isolated postgres financial maintenance", { skip: !isolated }, () => {
     await other.$disconnect();
     await cleanup();
     await prisma.$disconnect();
+    } finally {
+      await setFinancialMaintenanceMode("normal");
+    }
   });
 });

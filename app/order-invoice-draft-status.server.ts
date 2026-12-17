@@ -477,6 +477,21 @@ export async function updateDraftDocumentDetails(
     terms?: string | null;
   },
 ): Promise<void> {
+  return withFinancialWrite(shop, "draft-update", () =>
+    updateDraftDocumentDetailsUnlocked(shop, orderGid, input),
+  );
+}
+
+async function updateDraftDocumentDetailsUnlocked(
+  shop: string,
+  orderGid: string,
+  input: {
+    documentNumber?: string | null;
+    draftedAt?: Date | null;
+    customerNote?: string | null;
+    terms?: string | null;
+  },
+): Promise<void> {
   const sets: Prisma.Sql[] = [
     Prisma.sql`"updatedAt" = CURRENT_TIMESTAMP`,
   ];

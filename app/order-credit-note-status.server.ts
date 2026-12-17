@@ -666,6 +666,16 @@ export async function updateCreditNoteDocumentDetails(
   orderGid: string,
   input: UpdateCreditNoteDetailsInput,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  return withFinancialWrite(shop, "credit-note-update", () =>
+    updateCreditNoteDocumentDetailsUnlocked(shop, orderGid, input),
+  );
+}
+
+async function updateCreditNoteDocumentDetailsUnlocked(
+  shop: string,
+  orderGid: string,
+  input: UpdateCreditNoteDetailsInput,
+): Promise<{ ok: true } | { ok: false; error: string }> {
   const documentNumber = input.documentNumber.trim();
   const convertedAt = input.convertedAt;
   const reason = input.reason.trim();

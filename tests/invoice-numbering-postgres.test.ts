@@ -5,8 +5,16 @@ const isolated =
   process.env.BILLOXI_ISOLATED_PG === "1" &&
   /127\.0\.0\.1|localhost/.test(process.env.DATABASE_URL || "");
 
+async function ensureFinancialWritesOpen() {
+  const { setFinancialMaintenanceMode } = await import(
+    "../app/financial-maintenance.server.ts"
+  );
+  await setFinancialMaintenanceMode("normal");
+}
+
 describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
   it("protects deleted, voided, concurrent and tenant numbering", async () => {
+    await ensureFinancialWritesOpen();
     const prisma = (await import("../app/db.server.ts")).default;
     const {
       markOrderInvoicedWithSnapshot,
@@ -204,6 +212,7 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
   });
 
   it("keeps credit notes, replacement invoices, and 100-request issuance stable", async () => {
+    await ensureFinancialWritesOpen();
     const prisma = (await import("../app/db.server.ts")).default;
     const {
       markOrderInvoicedWithSnapshot,
@@ -456,6 +465,7 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
   });
 
   it("keeps the mandatory invoice fixture continuous through replacement and restore", async () => {
+    await ensureFinancialWritesOpen();
     const prisma = (await import("../app/db.server.ts")).default;
     const {
       markOrderInvoicedWithSnapshot,

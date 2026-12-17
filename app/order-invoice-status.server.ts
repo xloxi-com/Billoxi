@@ -877,6 +877,16 @@ export async function updateInvoiceDocumentDetails(
   orderGid: string,
   input: UpdateInvoiceDetailsInput,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  return withFinancialWrite(shop, "invoice-update", () =>
+    updateInvoiceDocumentDetailsUnlocked(shop, orderGid, input),
+  );
+}
+
+async function updateInvoiceDocumentDetailsUnlocked(
+  shop: string,
+  orderGid: string,
+  input: UpdateInvoiceDetailsInput,
+): Promise<{ ok: true } | { ok: false; error: string }> {
   const documentNumber = input.documentNumber.trim();
   const invoicedAt = input.invoicedAt;
   const customerNote = input.customerNote.trim();
