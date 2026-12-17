@@ -123,6 +123,7 @@ import {
 } from "../order-credit-note-status.server";
 import {
   invalidateSalesOrdersCache,
+  invalidateSalesOrdersCacheShared,
   loadSalesOrdersPage,
   parseSalesOrdersSearchParams,
   salesOrdersListMayHaveChanged,
@@ -553,7 +554,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // background poll — serverless instances keep separate in-memory caches, so
     // skipping invalidate can resurface a stale short list after a full fetch.
     if (force) {
-      invalidateSalesOrdersCache(session.shop);
+      await invalidateSalesOrdersCacheShared(session.shop);
       return Response.json({
         ok: true,
         document: "reload" as const,
@@ -562,7 +563,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       });
     }
     const changed = await salesOrdersListMayHaveChanged(admin, session.shop);
-    if (changed) invalidateSalesOrdersCache(session.shop);
+    if (changed) await invalidateSalesOrdersCacheShared(session.shop);
     return Response.json({
       ok: true,
       document: "reload" as const,

@@ -50,6 +50,10 @@ import {
   SALES_ORDER_VIEWS,
 } from "./sales-orders";
 import prisma from "./db.server";
+import {
+  bumpSalesOrderListRevision,
+  readSalesOrderListRevision,
+} from "./shop-sales-order-list-revision.server";
 
 const PAGE_SIZE = 25;
 /** Keep list hot while browsing Admin — invalidate on convert/delete/update. */
@@ -206,6 +210,10 @@ type AdminGraphql = {
 type CacheEntry = {
   expires: number;
   data: SalesOrdersPage;
+  /** Shared Postgres revision at the time this entry was stored. */
+  revision: number;
+  /** Shopify orders watermark when this entry was stored (missed-webhook safety). */
+  watermark: string;
 };
 
 const listCache = new Map<string, CacheEntry>();
@@ -1027,6 +1035,26 @@ function pruneCache(now: number) {
   }
 }
 
+async function storeListCacheEntry(args: {
+  key: string;
+  data: SalesOrdersPage;
+  shop: string;
+  admin: AdminGraphql;
+  revision: number;
+  now: number;
+}) {
+  if (args.revision < 0) return;
+  const watermark = await readOrdersWatermark(args.admin);
+  listWatermarkByShop.set(args.shop, watermark);
+  listCache.set(args.key, {
+    expires: args.now + CACHE_TTL_MS,
+    data: args.data,
+    revision: args.revision,
+    watermark,
+  });
+  pruneCache(args.now);
+}
+
 export function parseSalesOrdersSearchParams(url: URL) {
   const after = url.searchParams.get("after");
   const before = url.searchParams.get("before");
@@ -1207,59 +1235,81 @@ export async function loadSalesOrdersPage(
   ].join("|");
 
   const now = Date.now();
-  // Current Sales Order lists must not keep outdated totals for 300 seconds.
-  // Worker isolates do not share this Map, so current lists stay network-fresh.
-  if (!params.bypassCache && !useCurrentTotal) {
+  // List cache is per-isolate. Shared Postgres revision + Shopify watermark make
+  // hits safe across Vercel instances after webhook invalidation.
+  const listRevision = params.bypassCache
+    ? -1
+    : await readSalesOrderListRevision(shop);
+  if (!params.bypassCache) {
     const cached = listCache.get(cacheKeyBase);
-    if (cached && cached.expires > now) {
-      // Heal "—" gaps in the background — never block a warm cache hit.
-      if (
-        !isInvoicedView &&
-        !isCreditNoteView &&
-        !isPackingSlipView &&
-        !isReturnView &&
-        !isDraftView &&
-        cached.data.orders.some(
-          (order) => !String(order.salesOrderNumber || "").trim(),
-        )
-      ) {
-        const missingGids = cached.data.orders
-          .filter((order) => !String(order.salesOrderNumber || "").trim())
-          .map((order) => order.id);
-        if (missingGids.length > 0) {
-          void (async () => {
-            try {
-              await waitForSalesOrderNumberSync(shop);
-              if (!(await hasCompletedSalesOrderNumberSync(shop))) return;
-              const ensured = await ensureSalesOrderDocumentNumbers(
-                shop,
-                templateId,
-                missingGids,
-              );
-              const fresh = listCache.get(cacheKeyBase);
-              if (!fresh) return;
-              let changed = false;
-              const orders = fresh.data.orders.map((order) => {
-                const next = ensured.get(order.id)?.trim();
-                if (!next || order.salesOrderNumber === next) return order;
-                changed = true;
-                return { ...order, salesOrderNumber: next };
-              });
-              if (changed) {
-                listCache.set(cacheKeyBase, {
-                  expires: Date.now() + CACHE_TTL_MS,
-                  data: { ...fresh.data, orders },
-                });
-              }
-            } catch (error) {
-              console.warn("[sales-orders] background SO number heal failed:", error);
-            }
-          })();
-        }
+    if (
+      cached &&
+      cached.expires > now &&
+      cached.revision === listRevision
+    ) {
+      let watermarkOk = true;
+      if (useCurrentTotal) {
+        // Cheap first:1 UPDATED_AT probe catches missed webhooks without a
+        // full orders page fetch when the shared revision has not moved.
+        const liveWatermark = await readOrdersWatermark(admin);
+        watermarkOk = liveWatermark === cached.watermark;
+        listWatermarkByShop.set(shop, liveWatermark);
       }
+      if (watermarkOk) {
+        // Heal "—" gaps in the background — never block a warm cache hit.
+        if (
+          !isInvoicedView &&
+          !isCreditNoteView &&
+          !isPackingSlipView &&
+          !isReturnView &&
+          !isDraftView &&
+          cached.data.orders.some(
+            (order) => !String(order.salesOrderNumber || "").trim(),
+          )
+        ) {
+          const missingGids = cached.data.orders
+            .filter((order) => !String(order.salesOrderNumber || "").trim())
+            .map((order) => order.id);
+          if (missingGids.length > 0) {
+            void (async () => {
+              try {
+                await waitForSalesOrderNumberSync(shop);
+                if (!(await hasCompletedSalesOrderNumberSync(shop))) return;
+                const ensured = await ensureSalesOrderDocumentNumbers(
+                  shop,
+                  templateId,
+                  missingGids,
+                );
+                const fresh = listCache.get(cacheKeyBase);
+                if (!fresh) return;
+                let changed = false;
+                const orders = fresh.data.orders.map((order) => {
+                  const next = ensured.get(order.id)?.trim();
+                  if (!next || order.salesOrderNumber === next) return order;
+                  changed = true;
+                  return { ...order, salesOrderNumber: next };
+                });
+                if (changed) {
+                  listCache.set(cacheKeyBase, {
+                    ...fresh,
+                    expires: Date.now() + CACHE_TTL_MS,
+                    data: { ...fresh.data, orders },
+                  });
+                }
+              } catch (error) {
+                console.warn(
+                  "[sales-orders] background SO number heal failed:",
+                  error,
+                );
+              }
+            })();
+          }
+        }
 
-      // Flags are stored on the cached page. Print/download/email bust this cache.
-      return { ...cached.data, selectedView, availableViews };
+        // Flags are stored on the cached page. Print/download/email bust this cache.
+        return { ...cached.data, selectedView, availableViews };
+      }
+      listCache.delete(cacheKeyBase);
     }
   }
 
@@ -1742,10 +1792,14 @@ export async function loadSalesOrdersPage(
         forceDraft,
         forceReturn,
       );
-      if (!useCurrentTotal) {
-        listCache.set(cacheKeyBase, { expires: now + CACHE_TTL_MS, data });
-        pruneCache(now);
-      }
+      await storeListCacheEntry({
+        key: cacheKeyBase,
+        data,
+        shop,
+        admin,
+        revision: listRevision,
+        now,
+      });
       return data;
     }
 
@@ -1842,10 +1896,14 @@ export async function loadSalesOrdersPage(
       forceDraft,
       forceReturn,
     );
-    if (!useCurrentTotal) {
-      listCache.set(cacheKeyBase, { expires: now + CACHE_TTL_MS, data });
-      pruneCache(now);
-    }
+    await storeListCacheEntry({
+      key: cacheKeyBase,
+      data,
+      shop,
+      admin,
+      revision: listRevision,
+      now,
+    });
     return data;
   };
 
@@ -2055,10 +2113,14 @@ export async function loadSalesOrdersPage(
       params.before,
     );
     const data = await buildPage(pageItems, pageInfo, false);
-    if (!useCurrentTotal) {
-      listCache.set(cacheKeyBase, { expires: now + CACHE_TTL_MS, data });
-      pruneCache(now);
-    }
+    await storeListCacheEntry({
+      key: cacheKeyBase,
+      data,
+      shop,
+      admin,
+      revision: listRevision,
+      now,
+    });
     void rememberSalesOrdersWatermark(admin, shop);
     return data;
   }
@@ -2102,10 +2164,14 @@ export async function loadSalesOrdersPage(
     result.data.orders.pageInfo,
     false,
   );
-  if (!useCurrentTotal) {
-    listCache.set(cacheKeyBase, { expires: now + CACHE_TTL_MS, data });
-    pruneCache(now);
-  }
+  await storeListCacheEntry({
+    key: cacheKeyBase,
+    data,
+    shop,
+    admin,
+    revision: listRevision,
+    now,
+  });
   void rememberSalesOrdersWatermark(admin, shop);
   return data;
 }
@@ -2118,4 +2184,15 @@ export function invalidateSalesOrdersCache(shop?: string) {
   for (const key of listCache.keys()) {
     if (key.startsWith(`${shop}|`)) listCache.delete(key);
   }
+}
+
+/**
+ * Local list-cache clear + shared Postgres revision bump so other Vercel
+ * isolates cannot keep serving a warm Sales Order list after a webhook.
+ */
+export async function invalidateSalesOrdersCacheShared(
+  shop: string,
+): Promise<number> {
+  invalidateSalesOrdersCache(shop);
+  return bumpSalesOrderListRevision(shop);
 }

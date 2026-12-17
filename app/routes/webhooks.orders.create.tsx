@@ -78,7 +78,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       );
     }
 
-    invalidateCurrentOrderViews(shop, orderGid);
+    await invalidateCurrentOrderViews(shop, orderGid);
   } catch (error) {
     console.error("orders/create: assign number failed", {
       shop,
@@ -86,7 +86,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       error,
     });
     // Still bust cache so the list can pick up the order; number may assign on next list load.
-    invalidateCurrentOrderViews(shop, orderGid);
+    await invalidateCurrentOrderViews(shop, orderGid);
     throw error;
   }
 

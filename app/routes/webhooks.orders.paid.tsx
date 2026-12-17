@@ -42,7 +42,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     console.warn("orders/paid: missing order id", { shop });
     return new Response();
   }
-  invalidateCurrentOrderViews(shop, orderGid);
+  await invalidateCurrentOrderViews(shop, orderGid);
 
   try {
     if (!(await shopHasCapability(shop, "autoInvoice"))) {
@@ -64,7 +64,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       orderGid,
       automatic: true,
     });
-    invalidateCurrentOrderViews(shop, orderGid);
+    await invalidateCurrentOrderViews(shop, orderGid);
     if (!documentNumber) {
       console.log(
         `orders/paid: skipped deleted invoice recreation → ${orderGid}`,

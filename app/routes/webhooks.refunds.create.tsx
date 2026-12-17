@@ -22,7 +22,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     console.warn("refunds/create: missing order id", { shop });
     return new Response();
   }
-  invalidateCurrentOrderViews(shop, orderGid);
+  await invalidateCurrentOrderViews(shop, orderGid);
 
   const trigger = await resolveRefundTrigger(
     shop,

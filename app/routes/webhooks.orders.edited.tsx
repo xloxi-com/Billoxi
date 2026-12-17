@@ -43,7 +43,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   console.log(`Received ${topic} webhook for ${tenantShop} → ${orderGid}`);
-  invalidateCurrentOrderViews(
+  await invalidateCurrentOrderViews(
     tenantShop,
     orderGid,
     request.headers.get("X-Shopify-Triggered-At"),

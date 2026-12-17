@@ -17,12 +17,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   console.log(`Received ${topic} webhook for ${shop}`);
 
   const orderGid = orderGidFromReturnWebhookPayload(payload);
-  if (orderGid) invalidateCurrentOrderViews(shop, orderGid);
+  if (orderGid) await invalidateCurrentOrderViews(shop, orderGid);
 
   try {
     const result = await ensureReturnFromShopifyEvent(shop, admin, payload);
     if (result.orderGid) {
-      invalidateCurrentOrderViews(shop, result.orderGid);
+      await invalidateCurrentOrderViews(shop, result.orderGid);
     }
     if (result.created) {
       console.log(

@@ -21,7 +21,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     console.warn("orders/cancelled: missing order id", { shop });
     return new Response();
   }
-  invalidateCurrentOrderViews(shop, orderGid);
+  await invalidateCurrentOrderViews(shop, orderGid);
 
   try {
     const result = await maybeAutoCreateCreditNote(
