@@ -52,6 +52,21 @@ export const TEST_INVOICE_CONFIRMATION_REQUIRED =
 export const TEST_INVOICE_NOT_VERIFIED =
   "Test invoice eligibility could not be verified on the server. The invoice was not deleted.";
 
+export const ISSUED_INVOICE_NUMBER_CHANGE_BLOCKED =
+  "Official issued invoices cannot be renumbered. Void the invoice first (or fully credit it), then issue a correction. Eligible unissued or verified test invoices may change number.";
+
+export type InvoiceDeleteUiGuidance = {
+  canDelete: boolean;
+  needsTestConfirm: boolean;
+  reason: string;
+};
+
+export type InvoiceNumberChangeDecision = {
+  allowed: boolean;
+  reason: string;
+  kind: "unissued" | "voided" | "test" | "blocked";
+};
+
 type InvoiceEligibilityEvidence = {
   snapshot: Record<string, unknown> | null;
   reservationStatus: string | null;
@@ -474,6 +489,90 @@ export async function evaluateInvoiceDeletion(
     return { allowed: false, reason: ISSUED_INVOICE_DELETE_BLOCKED };
   }
   return { allowed: false, reason: TEST_INVOICE_CONFIRMATION_REQUIRED };
+}
+
+/**
+ * UI guidance for delete: unissued/voided delete directly; verified test needs
+ * explicit confirm; official issued invoices are not offered a fake "test" path.
+ */
+export async function describeInvoiceDeleteUi(
+  shop: string,
+  invoice: InvoiceLifecycleRow,
+): Promise<InvoiceDeleteUiGuidance> {
+  if (await invoiceHasAnyCreditNote(shop, invoice.id)) {
+    return {
+      canDelete: false,
+      needsTestConfirm: false,
+      reason: CREDIT_NOTE_BLOCKS_INVOICE_DELETE,
+    };
+  }
+  const direct = await evaluateInvoiceDeletion(shop, invoice, {});
+  if (direct.allowed) {
+    return {
+      canDelete: true,
+      needsTestConfirm: false,
+      reason: direct.reason,
+    };
+  }
+  if (
+    direct.reason === TEST_INVOICE_CONFIRMATION_REQUIRED ||
+    direct.reason === ISSUED_INVOICE_DELETE_BLOCKED
+  ) {
+    if (await verifyServerSideTestInvoice(shop, invoice)) {
+      return {
+        canDelete: true,
+        needsTestConfirm: true,
+        reason:
+          "Server-verified test invoice may be permanently deleted after confirmation.",
+      };
+    }
+    return {
+      canDelete: false,
+      needsTestConfirm: false,
+      reason: ISSUED_INVOICE_DELETE_BLOCKED,
+    };
+  }
+  return {
+    canDelete: false,
+    needsTestConfirm: false,
+    reason: direct.reason,
+  };
+}
+
+/** Number changes are limited to eligible unissued, voided, or verified test invoices. */
+export async function evaluateInvoiceNumberChange(
+  shop: string,
+  invoice: InvoiceLifecycleRow,
+): Promise<InvoiceNumberChangeDecision> {
+  const voided =
+    Boolean(invoice.voidedAt) || (invoice.lifecycleStatus || "") === "voided";
+  if (voided) {
+    return {
+      allowed: true,
+      kind: "voided",
+      reason: "Voided invoice number may be corrected.",
+    };
+  }
+  const evidence = await loadInvoiceEligibilityEvidence(shop, invoice);
+  if (isVerifiedUnissuedInvoice(invoice, evidence)) {
+    return {
+      allowed: true,
+      kind: "unissued",
+      reason: "Unissued invoice number may be corrected.",
+    };
+  }
+  if (await verifyServerSideTestInvoice(shop, invoice)) {
+    return {
+      allowed: true,
+      kind: "test",
+      reason: "Verified test invoice number may be corrected.",
+    };
+  }
+  return {
+    allowed: false,
+    kind: "blocked",
+    reason: ISSUED_INVOICE_NUMBER_CHANGE_BLOCKED,
+  };
 }
 
 export async function orderHasDeletedInvoiceHistory(

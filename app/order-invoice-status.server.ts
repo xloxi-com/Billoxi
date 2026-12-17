@@ -19,7 +19,10 @@ import {
   persistInvoiceNumberHighWater,
   recoverInvoiceNumberHistory,
 } from "./invoice-number-high-water.server";
+import { seriesKeyFromEntry } from "./transaction-number";
 import {
+  acquireDocumentNumberLock,
+  assertManualDocumentNumberAvailable,
   peekNextDocumentNumber,
   persistRecoveredDocumentFloor,
   recordExistingDocumentNumber,
@@ -33,6 +36,7 @@ import {
 import {
   canIssueReplacementInvoice,
   deleteInvoicesForOrders,
+  evaluateInvoiceNumberChange,
   ISSUED_INVOICE_DELETE_BLOCKED,
   loadInvoicesForOrder,
   markInvoiceCredited,
@@ -958,55 +962,125 @@ export async function updateInvoiceDocumentDetails(
     return { ok: false, error: "Invoice not found" };
   }
 
-  const conflict = await prisma.$queryRaw<Array<{ id: string }>>`
-    SELECT id
-    FROM "OrderInvoiceStatus"
-    WHERE shop = ${shop}
-      AND "documentNumber" = ${documentNumber}
-      AND id <> ${current.id}
-    LIMIT 1
-  `;
-  if (conflict[0]) {
-    return {
-      ok: false,
-      error: `Invoice number ${documentNumber} is already used`,
-    };
+  const previousNumber = (current.documentNumber || "").trim();
+  const numberChanged = documentNumber !== previousNumber;
+
+  if (numberChanged) {
+    const decision = await evaluateInvoiceNumberChange(shop, current);
+    if (!decision.allowed) {
+      return { ok: false, error: decision.reason };
+    }
   }
 
   try {
     const series = invoiceSeriesEntry(
       await loadNumberSeriesEntryForShop(shop, "invoice"),
     );
-    const parsed = parseNumberSeriesDigits(documentNumber, series);
-    const sequence = parsed?.sequence ?? null;
 
-    // Clear sequence on any other row that already owns this number, so the
-    // unique (shop, sequence) constraint allows reassigning after a manual edit.
-    if (sequence != null) {
-      await prisma.$executeRaw`
-        UPDATE "OrderInvoiceStatus"
-        SET sequence = NULL, "updatedAt" = CURRENT_TIMESTAMP
-        WHERE shop = ${shop}
-          AND sequence = ${sequence}
-          AND id <> ${current.id}
-      `;
+    if (numberChanged) {
+      const availability = await assertManualDocumentNumberAvailable({
+        shop,
+        documentType: "invoice",
+        entry: series,
+        documentNumber,
+        currentDocumentNumber: previousNumber,
+      });
+      if (availability) {
+        return { ok: false, error: availability };
+      }
     }
 
-    await prisma.$executeRaw`
-      UPDATE "OrderInvoiceStatus"
-      SET
-        "documentNumber" = ${documentNumber},
-        sequence = ${sequence},
-        "invoicedAt" = ${invoicedAt},
-        "customerNote" = ${customerNote || null},
-        terms = ${terms || null},
-        "updatedAt" = CURRENT_TIMESTAMP
-      WHERE shop = ${shop}
-        AND id = ${current.id}
-    `;
+    const parsed = parseNumberSeriesDigits(documentNumber, series);
+    const sequence = parsed?.sequence ?? null;
+    const seriesKey = seriesKeyFromEntry(series);
+
+    await prisma.$transaction(async (tx) => {
+      if (numberChanged) {
+        await acquireDocumentNumberLock(tx, shop, "invoice", seriesKey);
+      }
+
+      const conflict = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id
+        FROM "OrderInvoiceStatus"
+        WHERE shop = ${shop}
+          AND "documentNumber" = ${documentNumber}
+          AND id <> ${current.id}
+        LIMIT 1
+      `;
+      if (conflict[0]) {
+        throw new Error(`Invoice number ${documentNumber} is already used`);
+      }
+
+      // Clear sequence on any other row that already owns this number, so the
+      // unique (shop, sequence) constraint allows reassigning after a manual edit.
+      if (sequence != null) {
+        await tx.$executeRaw`
+          UPDATE "OrderInvoiceStatus"
+          SET sequence = NULL, "updatedAt" = CURRENT_TIMESTAMP
+          WHERE shop = ${shop}
+            AND sequence = ${sequence}
+            AND id <> ${current.id}
+        `;
+      }
+
+      await tx.$executeRaw`
+        UPDATE "OrderInvoiceStatus"
+        SET
+          "documentNumber" = ${documentNumber},
+          sequence = ${sequence},
+          "invoicedAt" = ${invoicedAt},
+          "customerNote" = ${customerNote || null},
+          terms = ${terms || null},
+          "updatedAt" = CURRENT_TIMESTAMP
+        WHERE shop = ${shop}
+          AND id = ${current.id}
+      `;
+
+      if (numberChanged) {
+        // Keep identity (invoice id / order) — only remint the display number claim.
+        if (previousNumber) {
+          await tx.$executeRaw`
+            UPDATE "DocumentNumberReservation"
+            SET "lifecycleStatus" = 'released'
+            WHERE shop = ${shop}
+              AND "documentType" = 'invoice'
+              AND (
+                "documentId" = ${current.id}
+                OR (
+                  "documentId" IS NULL
+                  AND "documentNumber" = ${previousNumber}
+                )
+              )
+              AND "lifecycleStatus" NOT IN ('deleted', 'deleted-draft', 'released')
+          `;
+        }
+        if (sequence != null) {
+          const status = String(current.lifecycleStatus || "issued")
+            .trim()
+            .toLowerCase();
+          const lifecycleStatus =
+            status === "voided"
+              ? ("voided" as const)
+              : status === "reserved"
+                ? ("reserved" as const)
+                : ("issued" as const);
+          await recordExistingDocumentNumber(tx, {
+            shop,
+            documentType: "invoice",
+            entry: series,
+            sequence,
+            documentNumber,
+            documentId: current.id,
+            orderGid: current.orderGid,
+            lifecycleStatus,
+          });
+        }
+      }
+    });
 
     // Keep auto-generate continuing after this number (INV-000100 → next INV-000101).
-    if (parsed) {
+    if (numberChanged && parsed) {
+      await raiseNumberSeriesNextSequence(shop, "invoice", parsed.sequence + 1);
       const allSeries = await loadNumberSeriesForShop(shop);
       const currentSeries = allSeries.invoice;
       const widened = widenStartingNumberPad(
@@ -1026,10 +1100,12 @@ export async function updateInvoiceDocumentDetails(
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Failed to update invoice";
-    if (/unique|duplicate/i.test(message)) {
+    if (/unique|duplicate|already used/i.test(message)) {
       return {
         ok: false,
-        error: `Invoice number ${documentNumber} is already used`,
+        error: /already used/i.test(message)
+          ? message
+          : `Invoice number ${documentNumber} is already used`,
       };
     }
     return { ok: false, error: message };
