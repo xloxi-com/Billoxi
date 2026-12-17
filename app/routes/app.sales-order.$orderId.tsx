@@ -84,8 +84,10 @@ import { resolveDocumentDataPolicy } from "../document-data-policy";
 import {
   InvoiceIssuanceError,
   issueInvoiceFromCurrentSalesOrder,
+  loadIssuedCreditNoteDocument,
   loadIssuedInvoiceDocument,
 } from "../invoice-issuance.server";
+import { loadInvoiceById } from "../invoice-lifecycle.server";
 import {
   loadInvoiceSettingsForShop,
   loadNumberSeriesEntryForShop,
@@ -122,6 +124,7 @@ import {
   ensureReturnDocumentNumbers,
 } from "../order-return-status.server";
 import {
+  getCreditNoteMetaByInvoiceId,
   getCreditNoteMetaByOrderGids,
   getAllCreditNoteOrderGids,
   ensureCreditNoteDocumentNumbers,
@@ -337,6 +340,11 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
           bypassCache,
           invoiceId: url.searchParams.get("invoiceId"),
         })
+      : isCreditNote
+      ? loadIssuedCreditNoteDocument(admin, orderGid, {
+          shop: session.shop,
+          invoiceId: url.searchParams.get("invoiceId"),
+        })
       : fetchSalesOrderDocument(admin, orderGid, {
         asCreditNote: isCreditNote,
         asReturn: isReturn,
@@ -483,8 +491,13 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       invoiceMetaPromise!,
       salesOrderNumbersPromise!,
     ]);
-    const currentMeta = creditMeta.get(order.id) ?? creditMeta.get(orderGid);
-    const currentInvoice = invoiceMeta.get(order.id) ?? invoiceMeta.get(orderGid);
+    const requestedInvoiceId = url.searchParams.get("invoiceId");
+    const currentMeta = requestedInvoiceId
+      ? await getCreditNoteMetaByInvoiceId(session.shop, requestedInvoiceId)
+      : creditMeta.get(order.id) ?? creditMeta.get(orderGid);
+    const currentInvoice = requestedInvoiceId
+      ? await loadInvoiceById(session.shop, requestedInvoiceId)
+      : invoiceMeta.get(order.id) ?? invoiceMeta.get(orderGid);
 
     // Credit Note# must be CN-… — never fall back to invoice number.
     let creditNoteNumber = currentMeta?.documentNumber?.trim() || "";
@@ -513,9 +526,27 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       creditNoteMetaPromise!,
       salesOrderNumbersPromise!,
     ]);
-    const currentMeta = invoiceMeta.get(order.id) ?? invoiceMeta.get(orderGid);
-    const currentCredit =
-      creditNoteMeta.get(order.id) ?? creditNoteMeta.get(orderGid);
+    const requestedInvoiceId = url.searchParams.get("invoiceId");
+    const requestedInvoice = requestedInvoiceId
+      ? await loadInvoiceById(session.shop, requestedInvoiceId)
+      : null;
+    const currentMeta = requestedInvoice
+      ? {
+          id: requestedInvoice.id,
+          invoicedAt: requestedInvoice.invoicedAt,
+          createdAt: requestedInvoice.createdAt,
+          updatedAt: requestedInvoice.updatedAt,
+          documentNumber: requestedInvoice.documentNumber,
+          sequence: requestedInvoice.sequence,
+          customerNote: requestedInvoice.customerNote,
+          terms: requestedInvoice.terms,
+          voidedAt: requestedInvoice.voidedAt,
+          archivedAt: requestedInvoice.archivedAt,
+        }
+      : invoiceMeta.get(order.id) ?? invoiceMeta.get(orderGid);
+    const currentCredit = requestedInvoice?.id
+      ? await getCreditNoteMetaByInvoiceId(session.shop, requestedInvoice.id)
+      : creditNoteMeta.get(order.id) ?? creditNoteMeta.get(orderGid);
     hasCreditNote = Boolean(currentCredit);
     creditNoteVoided = Boolean(currentCredit?.voidedAt);
     invoiceVoided = Boolean(currentMeta?.voidedAt);
@@ -927,12 +958,26 @@ export async function action({ request, params }: ActionFunctionArgs) {
         { status: 400 },
       );
     }
+    const requestedInvoiceId = new URL(request.url).searchParams.get("invoiceId");
+    const requestedInvoice = requestedInvoiceId
+      ? await loadInvoiceById(session.shop, requestedInvoiceId)
+      : null;
     const invoiceMeta = await getInvoicedMetaByOrderGids(session.shop, [
       orderGid,
     ]);
-    if (invoiceMeta.get(orderGid)?.voidedAt) {
+    const targetInvoice = requestedInvoice ?? invoiceMeta.get(orderGid);
+    if (
+      (requestedInvoiceId &&
+        (!requestedInvoice || requestedInvoice.orderGid !== orderGid)) ||
+      targetInvoice?.voidedAt
+    ) {
       return Response.json(
-        { ok: false, error: "Voided invoices cannot create a credit note" },
+        {
+          ok: false,
+          error: requestedInvoiceId && !requestedInvoice
+            ? "Invoice not found"
+            : "Voided invoices cannot create a credit note",
+        },
         { status: 400 },
       );
     }
@@ -940,6 +985,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
     try {
       const documentNumber = await markOrderCreditNote(session.shop, orderGid, {
         reason,
+        invoiceId: requestedInvoiceId || targetInvoice?.id || null,
+        amount: String(formData.get("amount") || "").trim() || null,
       });
       invalidateSalesOrderDocumentCache(session.shop, orderGid);
       invalidateDraftOrderDocumentCache(session.shop, orderGid);
@@ -2531,15 +2578,12 @@ export default function SalesOrderDocumentPage() {
     convertFetcher.submit({ intent: "delete-invoice" }, { method: "post" });
   }, [
     convertFetcher,
-    data.hasCreditNote,
-    invoiceVoided,
     isConverting,
     isCreditNote,
     isDraft,
     isInvoice,
     isPackingSlip,
     isReturn,
-    t,
   ]);
 
   useEffect(() => {
@@ -2854,14 +2898,10 @@ export default function SalesOrderDocumentPage() {
                 convertFetcher.formData?.get("intent") === "delete-draft")) ||
             undefined
           }
-          disabled={
-            isConverting ||
-            (isInvoice && (Boolean(data.hasCreditNote) || invoiceVoided)) ||
-            undefined
-          }
+          disabled={isConverting || undefined}
           onClick={() => setDeleteInvoiceOpen(true)}
         >
-          {t("common.delete")}
+          {isInvoice ? "Archive / Remove from List" : t("common.delete")}
         </s-button>
       ) : null}
 
@@ -3319,7 +3359,9 @@ export default function SalesOrderDocumentPage() {
                     : t("detail.deleteInvoiceTitle")
           }
           primaryAction={{
-            content: t("common.delete"),
+            content: isInvoice
+              ? "Archive / Remove from List"
+              : t("common.delete"),
             destructive: true,
             onAction: handleDeleteInvoice,
             loading:
@@ -3331,8 +3373,7 @@ export default function SalesOrderDocumentPage() {
                   "delete-packing-slip" ||
                 convertFetcher.formData?.get("intent") === "delete-return" ||
                 convertFetcher.formData?.get("intent") === "delete-draft"),
-            disabled:
-              isInvoice && (Boolean(data.hasCreditNote) || invoiceVoided),
+            disabled: false,
           }}
           secondaryActions={[
             {

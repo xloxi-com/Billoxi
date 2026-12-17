@@ -12,10 +12,21 @@ import {
 } from "./number-series";
 import { loadNumberSeriesEntryForShop, raiseNumberSeriesNextSequence } from "./shop-settings.server";
 import { getInvoicedMetaByOrderGids } from "./order-invoice-status.server";
+import {
+  loadInvoiceById,
+  loadInvoicesForOrder,
+  pickCurrentInvoice,
+} from "./invoice-lifecycle.server";
+import { loadInvoiceFinancialSnapshot } from "./invoice-snapshot.server";
+import { addMoney, moneyGreaterThan, subtractMoney } from "./money";
+import { withBoundedDatabaseRetry } from "./db-retry.server";
+import { reserveDocumentNumber } from "./transaction-number.server";
 
 type OrderGidRow = { orderGid: string };
 
 export type CreditNoteOrderMeta = {
+  id?: string;
+  invoiceId?: string | null;
   convertedAt: Date;
   createdAt: Date;
   documentNumber: string | null;
@@ -24,12 +35,15 @@ export type CreditNoteOrderMeta = {
   customerNote: string | null;
   terms: string | null;
   voidedAt: Date | null;
+  creditAmount?: string | null;
 };
 
 export type MarkCreditNoteInput = {
   reason?: string;
   customerNote?: string;
   terms?: string;
+  invoiceId?: string | null;
+  amount?: string | null;
 };
 
 export type UpdateCreditNoteDetailsInput = {
@@ -79,29 +93,7 @@ async function getLastCreditNoteSequence(shop: string): Promise<number | null> {
   return Math.max(recovered, visible);
 }
 
-async function allocateNextCreditNoteNumber(
-  shop: string,
-  series: NumberSeriesEntry,
-): Promise<{ sequence: number; documentNumber: string }> {
-  const entry = creditNoteSeriesEntry(series);
-  const last = await getLastCreditNoteSequence(shop);
-  const sequence = resolveNumberSeriesNextSequence(entry, last);
-  const digitWidth = Math.max(
-    entry.startingNumber.replace(/\D/g, "").length,
-    String(sequence).length,
-    1,
-  );
-  const paddedEntry = {
-    ...entry,
-    startingNumber: widenStartingNumberPad(entry.startingNumber, digitWidth),
-  };
-  return {
-    sequence,
-    documentNumber: formatNumberSeriesValue(paddedEntry, sequence),
-  };
-}
-
-/** Batch lookup: which order GIDs have a credit note for this shop. */
+/** Batch lookup: which order GIDs have a credit note on the current invoice. */
 export async function getCreditNoteOrderGids(
   shop: string,
   orderGids: string[],
@@ -110,13 +102,26 @@ export async function getCreditNoteOrderGids(
   if (orderGids.length === 0) return marked;
 
   try {
-    const rows = await prisma.$queryRaw<OrderGidRow[]>`
-      SELECT "orderGid"
+    const rows = await prisma.$queryRaw<
+      Array<{ orderGid: string; invoiceId: string | null }>
+    >`
+      SELECT "orderGid", "invoiceId"
       FROM "OrderCreditNoteStatus"
       WHERE shop = ${shop}
         AND "orderGid" IN (${Prisma.join(orderGids)})
     `;
-    for (const row of rows) marked.add(row.orderGid);
+    const invoiceMeta = await getInvoicedMetaByOrderGids(shop, orderGids);
+    for (const row of rows) {
+      const currentInvoiceId = invoiceMeta.get(row.orderGid)?.id ?? null;
+      if (
+        currentInvoiceId &&
+        row.invoiceId &&
+        row.invoiceId !== currentInvoiceId
+      ) {
+        continue;
+      }
+      marked.add(row.orderGid);
+    }
   } catch {
     // Table missing until migrate.
   }
@@ -134,7 +139,7 @@ export async function getAllCreditNoteOrderGids(
         select: { orderGid: true },
         orderBy: { createdAt: "desc" },
       });
-      return rows.map((row) => row.orderGid);
+      return [...new Set(rows.map((row) => row.orderGid))];
     }
   } catch {
     // Fall through to raw SQL.
@@ -147,7 +152,7 @@ export async function getAllCreditNoteOrderGids(
       WHERE shop = ${shop}
       ORDER BY "createdAt" DESC
     `;
-    return rows.map((row) => row.orderGid);
+    return [...new Set(rows.map((row) => row.orderGid))];
   } catch {
     return [];
   }
@@ -184,13 +189,41 @@ export async function getCreditNoteMetaByOrderGids(
         reason,
         "customerNote",
         terms,
-        "voidedAt"
+        "voidedAt",
+        "invoiceId",
+        "creditAmount",
+        id
       FROM "OrderCreditNoteStatus"
       WHERE shop = ${shop}
         AND "orderGid" IN (${Prisma.join(orderGids)})
+      ORDER BY "convertedAt" ASC
     `;
-    for (const row of rows) {
+    const invoiceMeta = await getInvoicedMetaByOrderGids(shop, orderGids);
+    for (const row of rows as Array<{
+      id: string;
+      orderGid: string;
+      invoiceId: string | null;
+      convertedAt: Date;
+      createdAt: Date;
+      documentNumber: string | null;
+      sequence: number | null;
+      reason: string | null;
+      customerNote: string | null;
+      terms: string | null;
+      voidedAt: Date | null;
+      creditAmount: string | null;
+    }>) {
+      const currentInvoiceId = invoiceMeta.get(row.orderGid)?.id ?? null;
+      if (
+        currentInvoiceId &&
+        row.invoiceId &&
+        row.invoiceId !== currentInvoiceId
+      ) {
+        continue;
+      }
       marked.set(row.orderGid, {
+        id: row.id,
+        invoiceId: row.invoiceId,
         convertedAt: row.convertedAt,
         createdAt: row.createdAt ?? row.convertedAt,
         documentNumber: row.documentNumber,
@@ -199,6 +232,7 @@ export async function getCreditNoteMetaByOrderGids(
         customerNote: row.customerNote ?? null,
         terms: row.terms ?? null,
         voidedAt: row.voidedAt ?? null,
+        creditAmount: row.creditAmount ?? null,
       });
     }
   } catch {
@@ -228,6 +262,7 @@ export async function getCreditNoteMetaByOrderGids(
           customerNote: null,
           terms: null,
           voidedAt: null,
+          creditAmount: null,
         });
       }
     } catch {
@@ -245,6 +280,8 @@ export async function getAllCreditNoteMeta(
   try {
     const rows = await prisma.$queryRaw<
       Array<{
+        id: string;
+        invoiceId: string | null;
         orderGid: string;
         convertedAt: Date;
         createdAt: Date;
@@ -254,9 +291,12 @@ export async function getAllCreditNoteMeta(
         customerNote: string | null;
         terms: string | null;
         voidedAt: Date | null;
+        creditAmount: string | null;
       }>
     >`
       SELECT
+        id,
+        "invoiceId",
         "orderGid",
         "convertedAt",
         "createdAt",
@@ -265,13 +305,28 @@ export async function getAllCreditNoteMeta(
         reason,
         "customerNote",
         terms,
-        "voidedAt"
+        "voidedAt",
+        "creditAmount"
       FROM "OrderCreditNoteStatus"
       WHERE shop = ${shop}
       ORDER BY "createdAt" DESC
     `;
+    const invoiceMeta = await getInvoicedMetaByOrderGids(shop, [
+      ...new Set(rows.map((row) => row.orderGid)),
+    ]);
     for (const row of rows) {
+      if (marked.has(row.orderGid)) continue;
+      const currentInvoiceId = invoiceMeta.get(row.orderGid)?.id ?? null;
+      if (
+        currentInvoiceId &&
+        row.invoiceId &&
+        row.invoiceId !== currentInvoiceId
+      ) {
+        continue;
+      }
       marked.set(row.orderGid, {
+        id: row.id,
+        invoiceId: row.invoiceId,
         convertedAt: row.convertedAt,
         createdAt: row.createdAt ?? row.convertedAt,
         documentNumber: row.documentNumber,
@@ -280,6 +335,7 @@ export async function getAllCreditNoteMeta(
         customerNote: row.customerNote ?? null,
         terms: row.terms ?? null,
         voidedAt: row.voidedAt ?? null,
+        creditAmount: row.creditAmount ?? null,
       });
     }
   } catch {
@@ -335,6 +391,8 @@ export async function ensureCreditNoteDocumentNumbers(
         const sequence = nextSequence;
         const documentNumber = formatNumberSeriesValue(paddedEntry, sequence);
         try {
+          const creditNoteId = meta.get(orderGid)?.id;
+          if (!creditNoteId) break;
           const updated = await prisma.$executeRaw`
             UPDATE "OrderCreditNoteStatus"
             SET
@@ -342,7 +400,7 @@ export async function ensureCreditNoteDocumentNumbers(
               "documentNumber" = ${documentNumber},
               "updatedAt" = CURRENT_TIMESTAMP
             WHERE shop = ${shop}
-              AND "orderGid" = ${orderGid}
+              AND id = ${creditNoteId}
               AND "documentNumber" IS NULL
           `;
           if (Number(updated) > 0) {
@@ -357,7 +415,7 @@ export async function ensureCreditNoteDocumentNumbers(
             SELECT "documentNumber"
             FROM "OrderCreditNoteStatus"
             WHERE shop = ${shop}
-              AND "orderGid" = ${orderGid}
+              AND id = ${creditNoteId}
             LIMIT 1
           `;
           if (existing[0]?.documentNumber) {
@@ -392,139 +450,203 @@ export async function getLastCreditNoteAllocatedSequence(
   return getLastCreditNoteSequence(shop);
 }
 
-/** Mark a Shopify order / invoice as credit-note created (idempotent). */
+async function resolveCreditNoteInvoice(
+  shop: string,
+  orderGid: string,
+  invoiceId?: string | null,
+) {
+  if (invoiceId) {
+    const invoice = await loadInvoiceById(shop, invoiceId);
+    if (!invoice || invoice.orderGid !== orderGid) {
+      throw new Error("Credit note invoice was not found for this shop.");
+    }
+    return invoice;
+  }
+  const invoices = await loadInvoicesForOrder(shop, orderGid);
+  const current = pickCurrentInvoice(invoices);
+  if (!current) {
+    throw new Error("Create an invoice for this order before a credit note");
+  }
+  return current;
+}
+
+export async function getCreditNoteMetaByInvoiceId(
+  shop: string,
+  invoiceId: string,
+): Promise<CreditNoteOrderMeta | null> {
+  const rows = await prisma.$queryRaw<
+    Array<{
+      id: string;
+      invoiceId: string | null;
+      convertedAt: Date;
+      createdAt: Date;
+      documentNumber: string | null;
+      sequence: number | null;
+      reason: string | null;
+      customerNote: string | null;
+      terms: string | null;
+      voidedAt: Date | null;
+      creditAmount: string | null;
+    }>
+  >`
+    SELECT
+      id, "invoiceId", "convertedAt", "createdAt", "documentNumber", sequence,
+      reason, "customerNote", terms, "voidedAt", "creditAmount"
+    FROM "OrderCreditNoteStatus"
+    WHERE shop = ${shop}
+      AND "invoiceId" = ${invoiceId}
+    ORDER BY "convertedAt" DESC
+    LIMIT 1
+  `;
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    id: row.id,
+    invoiceId: row.invoiceId,
+    convertedAt: row.convertedAt,
+    createdAt: row.createdAt ?? row.convertedAt,
+    documentNumber: row.documentNumber,
+    sequence: row.sequence,
+    reason: row.reason ?? null,
+    customerNote: row.customerNote ?? null,
+    terms: row.terms ?? null,
+    voidedAt: row.voidedAt ?? null,
+    creditAmount: row.creditAmount ?? null,
+  };
+}
+
+/** Create a credit note against a specific invoice identity. */
 export async function markOrderCreditNote(
   shop: string,
   orderGid: string,
   input: MarkCreditNoteInput = {},
 ) {
-  const invoiced = await getInvoicedMetaByOrderGids(shop, [orderGid]);
-  if (!invoiced.has(orderGid)) {
-    throw new Error("Create an invoice for this order before a credit note");
+  const invoice = await resolveCreditNoteInvoice(shop, orderGid, input.invoiceId);
+  if (invoice.voidedAt) {
+    throw new Error("Voided invoices cannot create a credit note");
   }
 
-  const series = await loadNumberSeriesEntryForShop(shop, "credit-note");
+  const snapshot = await loadInvoiceFinancialSnapshot(
+    shop,
+    orderGid,
+    invoice.id,
+  );
+  const currencyCode = snapshot?.currencyCode || "USD";
+  const invoiceTotal = snapshot?.total || "0.00";
+  const series = creditNoteSeriesEntry(
+    await loadNumberSeriesEntryForShop(shop, "credit-note"),
+  );
   const reason = input.reason?.trim() || null;
   const customerNote = input.customerNote?.trim() || null;
   const terms = input.terms?.trim() || null;
 
-  try {
-    const existing = await prisma.$queryRaw<
-      Array<{ documentNumber: string | null; voidedAt: Date | null }>
-    >`
-      SELECT "documentNumber", "voidedAt"
-      FROM "OrderCreditNoteStatus"
-      WHERE shop = ${shop}
-        AND "orderGid" = ${orderGid}
-      LIMIT 1
-    `;
-
-    if (existing[0]?.documentNumber && !existing[0].voidedAt) {
-      await prisma.$executeRaw`
-        UPDATE "OrderCreditNoteStatus"
-        SET
-          "convertedAt" = CURRENT_TIMESTAMP,
-          reason = COALESCE(${reason}, reason),
-          "customerNote" = COALESCE(${customerNote}, "customerNote"),
-          terms = COALESCE(${terms}, terms),
-          "creditAmount" = NULL,
-          "updatedAt" = CURRENT_TIMESTAMP
-        WHERE shop = ${shop} AND "orderGid" = ${orderGid}
+  return withBoundedDatabaseRetry(() =>
+    prisma.$transaction(async (tx) => {
+      const existing = await tx.$queryRaw<
+        Array<{
+          id: string;
+          documentNumber: string | null;
+          voidedAt: Date | null;
+          creditAmount: string | null;
+        }>
+      >`
+        SELECT id, "documentNumber", "voidedAt", "creditAmount"
+        FROM "OrderCreditNoteStatus"
+        WHERE shop = ${shop}
+          AND "invoiceId" = ${invoice.id}
+          AND "voidedAt" IS NULL
+        ORDER BY "convertedAt" ASC
+        FOR UPDATE
       `;
-      return existing[0].documentNumber;
-    }
 
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      const { sequence, documentNumber } = await allocateNextCreditNoteNumber(
-        shop,
-        series,
-      );
-      try {
-        if (existing[0]) {
-          const updated = await prisma.$executeRaw`
-            UPDATE "OrderCreditNoteStatus"
-            SET
-              sequence = ${sequence},
-              "documentNumber" = COALESCE("documentNumber", ${documentNumber}),
-              "convertedAt" = CURRENT_TIMESTAMP,
-              reason = ${reason},
-              "customerNote" = ${customerNote},
-              terms = ${terms},
-              "creditAmount" = NULL,
-              "voidedAt" = NULL,
-              "updatedAt" = CURRENT_TIMESTAMP
-            WHERE shop = ${shop}
-              AND "orderGid" = ${orderGid}
-          `;
-          if (Number(updated) > 0) {
-            await raiseNumberSeriesNextSequence(shop, "credit-note", sequence + 1);
-            return existing[0].documentNumber || documentNumber;
-          }
-          continue;
-        }
-
-        await prisma.$executeRaw`
-          INSERT INTO "OrderCreditNoteStatus" (
-            id, shop, "orderGid", "convertedAt", sequence, "documentNumber",
-            reason, "customerNote", terms, "creditAmount",
-            "createdAt", "updatedAt"
-          )
-          VALUES (
-            ${randomUUID()},
-            ${shop},
-            ${orderGid},
-            CURRENT_TIMESTAMP,
-            ${sequence},
-            ${documentNumber},
-            ${reason},
-            ${customerNote},
-            ${terms},
-            NULL,
-            CURRENT_TIMESTAMP,
-            CURRENT_TIMESTAMP
-          )
-        `;
-        await raiseNumberSeriesNextSequence(shop, "credit-note", sequence + 1);
-        const { markInvoiceCredited } = await import(
-          "./order-invoice-status.server"
-        );
-        await markInvoiceCredited(shop, orderGid).catch(() => {});
-        return documentNumber;
-      } catch (error) {
-        const isUnique =
-          (error instanceof Prisma.PrismaClientKnownRequestError &&
-            error.code === "P2002") ||
-          (typeof error === "object" &&
-            error &&
-            "code" in error &&
-            (error as { code?: string }).code === "23505");
-        if (isUnique) continue;
-        throw error;
+      let credited = "0.00";
+      for (const row of existing) {
+        const amount = row.creditAmount || invoiceTotal;
+        credited = addMoney(credited, amount, currencyCode) || credited;
       }
-    }
-  } catch (error) {
-    if (error instanceof Error && error.message.includes("invoice")) {
-      throw error;
-    }
-    // Last-resort insert without extended columns if schema lagging.
-    try {
-      await prisma.$executeRaw`
-        INSERT INTO "OrderCreditNoteStatus" (id, shop, "orderGid", "convertedAt", "createdAt", "updatedAt")
+
+      const remaining =
+        subtractMoney(invoiceTotal, credited, currencyCode) || "0.00";
+      const requested = input.amount?.trim() || remaining;
+      if (
+        !input.amount &&
+        existing[0]?.documentNumber &&
+        !moneyGreaterThan(remaining, "0.00", currencyCode)
+      ) {
+        return existing[existing.length - 1]!.documentNumber!;
+      }
+      if (Number(remaining) <= 0.009) {
+        if (!input.amount && existing[0]?.documentNumber) {
+          return existing[existing.length - 1]!.documentNumber!;
+        }
+        throw new Error("This invoice has no remaining amount to credit.");
+      }
+      if (
+        Number(requested) <= 0 ||
+        moneyGreaterThan(requested, remaining, currencyCode)
+      ) {
+        throw new Error(
+          `Credit amount must be greater than zero and no more than ${remaining}.`,
+        );
+      }
+
+      const creditNoteId = randomUUID();
+      const allocated = await reserveDocumentNumber(tx, {
+        shop,
+        documentType: "credit-note",
+        entry: series,
+        documentId: creditNoteId,
+        orderGid,
+        lifecycleStatus: "issued",
+      });
+
+      await tx.$executeRaw`
+        INSERT INTO "OrderCreditNoteStatus" (
+          id, shop, "orderGid", "invoiceId", "convertedAt", sequence, "documentNumber",
+          reason, "customerNote", terms, "creditAmount",
+          "createdAt", "updatedAt"
+        )
         VALUES (
-          ${randomUUID()},
+          ${creditNoteId},
           ${shop},
           ${orderGid},
+          ${invoice.id},
           CURRENT_TIMESTAMP,
+          ${allocated.sequence},
+          ${allocated.documentNumber},
+          ${reason},
+          ${customerNote},
+          ${terms},
+          ${requested},
           CURRENT_TIMESTAMP,
           CURRENT_TIMESTAMP
         )
       `;
-    } catch {
-      throw error;
-    }
-  }
 
-  return "";
+      const creditedAfter = addMoney(credited, requested, currencyCode) || requested;
+      const leftover =
+        subtractMoney(invoiceTotal, creditedAfter, currencyCode) || "0.00";
+      if (!moneyGreaterThan(leftover, "0.00", currencyCode)) {
+        await tx.$executeRaw`
+          UPDATE "OrderInvoiceStatus"
+          SET
+            "lifecycleStatus" = 'credited',
+            "updatedAt" = CURRENT_TIMESTAMP
+          WHERE shop = ${shop}
+            AND id = ${invoice.id}
+            AND "voidedAt" IS NULL
+        `;
+      }
+
+      return allocated.documentNumber;
+    }),
+  ).then(async (documentNumber) => {
+    const parsed = Number.parseInt(String(documentNumber).replace(/\D/g, ""), 10);
+    if (Number.isFinite(parsed)) {
+      await raiseNumberSeriesNextSequence(shop, "credit-note", parsed + 1);
+    }
+    return documentNumber;
+  });
 }
 
 /** Update credit note number, date, reason, notes, and terms. */
@@ -546,23 +668,19 @@ export async function updateCreditNoteDocumentDetails(
     return { ok: false, error: "Invalid credit note date" };
   }
 
-  const existing = await prisma.$queryRaw<Array<{ orderGid: string }>>`
-    SELECT "orderGid"
-    FROM "OrderCreditNoteStatus"
-    WHERE shop = ${shop}
-      AND "orderGid" = ${orderGid}
-    LIMIT 1
-  `;
-  if (!existing[0]) {
+  const currentMeta = (await getCreditNoteMetaByOrderGids(shop, [orderGid])).get(
+    orderGid,
+  );
+  if (!currentMeta?.id) {
     return { ok: false, error: "Credit note not found" };
   }
 
-  const conflict = await prisma.$queryRaw<Array<{ orderGid: string }>>`
-    SELECT "orderGid"
+  const conflict = await prisma.$queryRaw<Array<{ id: string }>>`
+    SELECT id
     FROM "OrderCreditNoteStatus"
     WHERE shop = ${shop}
       AND "documentNumber" = ${documentNumber}
-      AND "orderGid" <> ${orderGid}
+      AND id <> ${currentMeta.id}
     LIMIT 1
   `;
   if (conflict[0]) {
@@ -585,7 +703,7 @@ export async function updateCreditNoteDocumentDetails(
         SET sequence = NULL, "updatedAt" = CURRENT_TIMESTAMP
         WHERE shop = ${shop}
           AND sequence = ${sequence}
-          AND "orderGid" <> ${orderGid}
+          AND id <> ${currentMeta.id}
       `;
     }
 
@@ -598,10 +716,9 @@ export async function updateCreditNoteDocumentDetails(
         reason = ${reason || null},
         "customerNote" = ${customerNote || null},
         terms = ${terms || null},
-        "creditAmount" = NULL,
         "updatedAt" = CURRENT_TIMESTAMP
       WHERE shop = ${shop}
-        AND "orderGid" = ${orderGid}
+        AND id = ${currentMeta.id}
     `;
     return { ok: true };
   } catch (error) {
@@ -622,22 +739,28 @@ export async function updateCreditNoteDocumentDetails(
   }
 }
 
-/** Soft-void credit notes (keeps history; list can filter). */
+/** Soft-void credit notes for the current invoice of each order. */
 export async function voidOrdersCreditNote(shop: string, orderGids: string[]) {
   const gids = orderGids.map((gid) => gid.trim()).filter(Boolean);
   if (gids.length === 0) return 0;
+
+  const meta = await getCreditNoteMetaByOrderGids(shop, gids);
+  const creditNoteIds = [...meta.values()]
+    .map((row) => row.id)
+    .filter((id): id is string => Boolean(id));
+  if (creditNoteIds.length === 0) return 0;
 
   await prisma.$executeRaw`
     UPDATE "OrderCreditNoteStatus"
     SET "voidedAt" = CURRENT_TIMESTAMP, "updatedAt" = CURRENT_TIMESTAMP
     WHERE shop = ${shop}
-      AND "orderGid" IN (${Prisma.join(gids)})
+      AND id IN (${Prisma.join(creditNoteIds)})
       AND "voidedAt" IS NULL
   `;
-  return gids.length;
+  return creditNoteIds.length;
 }
 
-/** Remove credit note records for the given orders. */
+/** Remove credit notes for the current invoice of each order. */
 export async function unmarkOrdersCreditNote(
   shop: string,
   orderGids: string[],
@@ -645,10 +768,16 @@ export async function unmarkOrdersCreditNote(
   const gids = orderGids.map((gid) => gid.trim()).filter(Boolean);
   if (gids.length === 0) return 0;
 
+  const meta = await getCreditNoteMetaByOrderGids(shop, gids);
+  const creditNoteIds = [...meta.values()]
+    .map((row) => row.id)
+    .filter((id): id is string => Boolean(id));
+  if (creditNoteIds.length === 0) return 0;
+
   try {
     if (hasCreditNoteDelegate()) {
       const result = await prisma.orderCreditNoteStatus.deleteMany({
-        where: { shop, orderGid: { in: gids } },
+        where: { shop, id: { in: creditNoteIds } },
       });
       return result.count;
     }
@@ -659,7 +788,7 @@ export async function unmarkOrdersCreditNote(
   await prisma.$executeRaw`
     DELETE FROM "OrderCreditNoteStatus"
     WHERE shop = ${shop}
-      AND "orderGid" IN (${Prisma.join(gids)})
+      AND id IN (${Prisma.join(creditNoteIds)})
   `;
-  return gids.length;
+  return creditNoteIds.length;
 }

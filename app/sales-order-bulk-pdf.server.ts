@@ -318,9 +318,12 @@ async function prepareOrdersForPdf(args: {
         const credit = creditMeta.get(orderGid);
         if (!credit) return null;
 
-        const order = await fetchSalesOrderDocument(args.admin, orderGid, {
-          asCreditNote: true,
+        const { loadIssuedCreditNoteDocument } = await import(
+          "./invoice-issuance.server"
+        );
+        const order = await loadIssuedCreditNoteDocument(args.admin, orderGid, {
           shop: args.shop,
+          invoiceId: credit.invoiceId,
         });
         if (!order) return null;
 
@@ -419,6 +422,7 @@ async function prepareOrdersForPdf(args: {
 
         const order = await loadIssuedInvoiceDocument(args.admin, orderGid, {
           shop: args.shop,
+          invoiceId: meta.id,
         });
         if (!order) return null;
 

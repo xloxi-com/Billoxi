@@ -169,7 +169,7 @@ describe("invoice numbering protection", () => {
 
   it("7 concurrent invoice issuance stays in one atomic snapshot transaction", () => {
     const status = readFileSync("app/order-invoice-status.server.ts", "utf8");
-    assert.match(status, /pg_advisory_xact_lock/);
+    assert.match(status, /pg_try_advisory_xact_lock/);
     assert.match(status, /InvoiceNumberHighWater/);
     assert.match(status, /prisma\.\$transaction/);
   });

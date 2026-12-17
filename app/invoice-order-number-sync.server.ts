@@ -2,31 +2,22 @@ import { randomUUID } from "node:crypto";
 
 import prisma from "./db.server";
 import {
-  formatNumberSeriesValue,
   normalizeNumberSeriesEntry,
-  resolveNumberSeriesNextSequence,
-  widenStartingNumberPad,
   type NumberSeriesEntry,
 } from "./number-series";
 import {
   loadInvoiceSettingsForShop,
   loadNumberSeriesForShop,
   loadNumberSyncFlagsForShop,
-  saveNumberSeriesForShop,
 } from "./shop-settings.server";
 import {
+  ensureInvoiceDocumentNumbers,
   getAllInvoicedOrderGids,
   getLastInvoiceAllocatedSequence,
 } from "./order-invoice-status.server";
 import type { AdminGraphql } from "./sales-order-number.server";
 import { invalidateSalesOrdersCache } from "./sales-orders.server";
-import { fetchSalesOrderDocument } from "./sales-order-document.server";
-import {
-  assertInvoiceDocumentIssuable,
-  captureInvoiceFinancialSnapshot,
-} from "./invoice-financial-snapshot";
 import { invoiceSnapshotStoreReady } from "./invoice-snapshot.server";
-import type { InvoiceFinancialSnapshot } from "./invoice-financial-snapshot";
 import { persistInvoiceNumberHighWater } from "./invoice-number-high-water.server";
 
 const syncInFlight = new Map<string, Promise<void>>();
@@ -209,20 +200,6 @@ export async function ensureInvoiceOrderNumbersSynced(
   await markInvoiceOrderNumbersSynced(shop);
 }
 
-/** Clear INV- numbers for every invoice row (keeps notes/terms). */
-async function clearAllInvoiceDocumentNumbers(shop: string): Promise<number> {
-  const result = await prisma.$executeRaw`
-    UPDATE "OrderInvoiceStatus"
-    SET
-      sequence = NULL,
-      "documentNumber" = NULL,
-      "updatedAt" = CURRENT_TIMESTAMP
-    WHERE shop = ${shop}
-      AND ("documentNumber" IS NOT NULL OR sequence IS NOT NULL)
-  `;
-  return Number(result);
-}
-
 /**
  * Paid Shopify order GIDs oldest → newest (by createdAt).
  * Used to create Billoxi invoices for an old store's paid history.
@@ -310,94 +287,6 @@ async function fetchAllPaidOrderGidsByCreatedAtOldestFirst(
     ids.push(row.id);
   }
   return ids;
-}
-
-async function upsertInvoiceNumber(
-  shop: string,
-  orderGid: string,
-  sequence: number,
-  documentNumber: string,
-): Promise<void> {
-  const updated = await prisma.$executeRaw`
-    UPDATE "OrderInvoiceStatus"
-    SET
-      sequence = ${sequence},
-      "documentNumber" = ${documentNumber},
-      "invoicedAt" = COALESCE("invoicedAt", CURRENT_TIMESTAMP),
-      "updatedAt" = CURRENT_TIMESTAMP
-    WHERE shop = ${shop}
-      AND "orderGid" = ${orderGid}
-  `;
-  if (Number(updated) > 0) return;
-
-  await prisma.$executeRaw`
-    INSERT INTO "OrderInvoiceStatus" (
-      id, shop, "orderGid", "invoicedAt", sequence, "documentNumber",
-      "createdAt", "updatedAt"
-    )
-    VALUES (
-      ${randomUUID()},
-      ${shop},
-      ${orderGid},
-      CURRENT_TIMESTAMP,
-      ${sequence},
-      ${documentNumber},
-      CURRENT_TIMESTAMP,
-      CURRENT_TIMESTAMP
-    )
-    ON CONFLICT ("shop", "documentNumber") DO NOTHING
-  `;
-}
-
-async function upsertInvoiceNumberWithSnapshot(
-  shop: string,
-  orderGid: string,
-  sequence: number,
-  documentNumber: string,
-  snapshot: InvoiceFinancialSnapshot,
-): Promise<void> {
-  if (snapshot.shop !== shop || snapshot.orderGid !== orderGid) {
-    throw new Error("Invoice snapshot tenant does not match the issuing shop.");
-  }
-  const payload = JSON.stringify(snapshot);
-  await prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`
-      SELECT pg_advisory_xact_lock(hashtext(${`billoxi-invoice:${shop}`}))
-    `;
-    const updated = await tx.$executeRaw`
-      UPDATE "OrderInvoiceStatus"
-      SET
-        sequence = ${sequence},
-        "documentNumber" = ${documentNumber},
-        "financialSnapshot" = COALESCE("financialSnapshot", ${payload}::jsonb),
-        "snapshotCapturedAt" = COALESCE("snapshotCapturedAt", CURRENT_TIMESTAMP),
-        "invoicedAt" = COALESCE("invoicedAt", CURRENT_TIMESTAMP),
-        "updatedAt" = CURRENT_TIMESTAMP
-      WHERE shop = ${shop}
-        AND "orderGid" = ${orderGid}
-    `;
-    if (Number(updated) > 0) return;
-
-    await tx.$executeRaw`
-      INSERT INTO "OrderInvoiceStatus" (
-        id, shop, "orderGid", "invoicedAt", sequence, "documentNumber",
-        "financialSnapshot", "snapshotCapturedAt", "createdAt", "updatedAt"
-      )
-      VALUES (
-        ${randomUUID()},
-        ${shop},
-        ${orderGid},
-        CURRENT_TIMESTAMP,
-        ${sequence},
-        ${documentNumber},
-        ${payload}::jsonb,
-        CURRENT_TIMESTAMP,
-        CURRENT_TIMESTAMP,
-        CURRENT_TIMESTAMP
-      )
-      ON CONFLICT ("shop", "documentNumber") DO NOTHING
-    `;
-  });
 }
 
 /**
@@ -497,73 +386,37 @@ export async function syncInvoiceOrderNumbersForShop(
 
     const previouslyInvoiced = new Set(await getAllInvoicedOrderGids(shop));
     const snapshotReady = await invoiceSnapshotStoreReady();
-    await clearAllInvoiceDocumentNumbers(shop);
-
-    const lastAllocated = await getLastInvoiceAllocatedSequence(shop);
-    let sequence = resolveNumberSeriesNextSequence(series, lastAllocated);
-    const digitWidth = Math.max(
-      series.startingNumber.replace(/\D/g, "").length,
-      String(sequence + Math.max(0, orderGids.length - 1)).length,
-      1,
-    );
-    const paddedEntry = {
-      ...series,
-      startingNumber: widenStartingNumberPad(series.startingNumber, digitWidth),
-    };
 
     let assigned = 0;
+    let skipped = 0;
     let lastNumber: string | null = null;
-    let lastSequence: number | null = null;
+
+    await ensureInvoiceDocumentNumbers(shop, [...previouslyInvoiced]);
 
     for (const orderGid of orderGids) {
-      const alreadyInvoiced = previouslyInvoiced.has(orderGid);
-      if (!alreadyInvoiced) {
-        if (!snapshotReady) {
-          throw new Error(
-            "Invoice snapshot storage is not available. Apply the additive invoice snapshot migration before syncing new invoices.",
-          );
-        }
-        const current = await fetchSalesOrderDocument(admin, orderGid, {
-          shop,
-          bypassCache: true,
-          dataPolicy: "current-sales-order",
-        });
-        assertInvoiceDocumentIssuable(current);
-        const snapshot = captureInvoiceFinancialSnapshot({
-          shop,
-          orderGid,
-          document: current,
-        });
-        const documentNumber = formatNumberSeriesValue(paddedEntry, sequence);
-        await upsertInvoiceNumberWithSnapshot(
-          shop,
-          orderGid,
-          sequence,
-          documentNumber,
-          snapshot,
-        );
-        assigned += 1;
-        lastNumber = documentNumber;
-        lastSequence = sequence;
-        sequence += 1;
+      if (previouslyInvoiced.has(orderGid)) {
+        skipped += 1;
         continue;
       }
-
-      const documentNumber = formatNumberSeriesValue(paddedEntry, sequence);
-      await upsertInvoiceNumber(shop, orderGid, sequence, documentNumber);
+      if (!snapshotReady) {
+        throw new Error(
+          "Invoice snapshot storage is not available. Apply the additive invoice snapshot migration before syncing new invoices.",
+        );
+      }
+      const { issueInvoiceFromCurrentSalesOrder } = await import(
+        "./invoice-issuance.server"
+      );
+      const documentNumber = await issueInvoiceFromCurrentSalesOrder({
+        admin,
+        shop,
+        orderGid,
+      });
       assigned += 1;
       lastNumber = documentNumber;
-      lastSequence = sequence;
-      sequence += 1;
     }
 
-    const clearedInvoice = { ...numberSeries.invoice };
-    delete (clearedInvoice as { nextSequence?: number }).nextSequence;
-    const savedSeries = await saveNumberSeriesForShop(shop, {
-      ...numberSeries,
-      invoice: clearedInvoice,
-    });
-
+    const lastSequence = await getLastInvoiceAllocatedSequence(shop);
+    const savedSeries = numberSeries;
     if (lastSequence != null) {
       await persistInvoiceNumberHighWater(shop, lastSequence);
     }
@@ -573,7 +426,7 @@ export async function syncInvoiceOrderNumbersForShop(
 
     return {
       assigned,
-      skipped: 0,
+      skipped,
       lastNumber,
       lastAllocatedSequence: lastSequence,
       invoiceOrderSync,

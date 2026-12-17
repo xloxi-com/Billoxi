@@ -55,7 +55,7 @@ export async function maybeAutoCreateCreditNote(
   }
 
   const existing = await getCreditNoteOrderGids(shop, [orderGid]);
-  if (existing.has(orderGid)) {
+  if (existing.has(orderGid) && trigger !== "partial-refund") {
     return { created: false, skipped: "already-exists" };
   }
 

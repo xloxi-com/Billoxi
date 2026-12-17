@@ -123,19 +123,60 @@ export function pickInvoiceForLegacyLink(
   return rows[0] ?? null;
 }
 
-export async function orderHasCreditNote(
+export async function invoiceHasCreditNote(
   shop: string,
-  orderGid: string,
+  invoiceId: string,
 ): Promise<boolean> {
   const rows = await prisma.$queryRaw<Array<{ id: string }>>`
     SELECT id
     FROM "OrderCreditNoteStatus"
     WHERE shop = ${shop}
-      AND "orderGid" = ${orderGid}
+      AND "invoiceId" = ${invoiceId}
       AND "voidedAt" IS NULL
     LIMIT 1
   `;
   return Boolean(rows[0]);
+}
+
+export async function invoiceCreditedAmount(
+  shop: string,
+  invoiceId: string,
+): Promise<string> {
+  const rows = await prisma.$queryRaw<Array<{ creditAmount: string | null }>>`
+    SELECT "creditAmount"
+    FROM "OrderCreditNoteStatus"
+    WHERE shop = ${shop}
+      AND "invoiceId" = ${invoiceId}
+      AND "voidedAt" IS NULL
+  `;
+  let total = 0;
+  for (const row of rows) {
+    const amount = Number(row.creditAmount);
+    if (Number.isFinite(amount) && amount > 0) total += amount;
+  }
+  return total.toFixed(2);
+}
+
+export async function invoiceIsFullyCredited(
+  shop: string,
+  invoice: InvoiceLifecycleRow,
+): Promise<boolean> {
+  if ((invoice.lifecycleStatus || "issued") === "credited") return true;
+  const snapshotRows = await prisma.$queryRaw<
+    Array<{ total: string | null }>
+  >`
+    SELECT "financialSnapshot" ->> 'total' AS total
+    FROM "OrderInvoiceStatus"
+    WHERE shop = ${shop}
+      AND id = ${invoice.id}
+    LIMIT 1
+  `;
+  const invoiceTotal = Number(snapshotRows[0]?.total);
+  if (!Number.isFinite(invoiceTotal) || invoiceTotal <= 0) {
+    return invoiceHasCreditNote(shop, invoice.id);
+  }
+  const credited = Number(await invoiceCreditedAmount(shop, invoice.id));
+  return credited + 0.009 >= invoiceTotal;
 }
 
 export async function canIssueReplacementInvoice(
@@ -148,16 +189,16 @@ export async function canIssueReplacementInvoice(
   }
   const active = rows.find((row) => isActiveBillingInvoice(row));
   if (active) {
-    const credited = await orderHasCreditNote(shop, orderGid);
-    if (!credited) {
+    const fullyCredited = await invoiceIsFullyCredited(shop, active);
+    if (!fullyCredited) {
       return {
         allowed: false,
         original: active,
         reason:
-          "This sales order already has an active invoice. Void or credit the invoice before converting again.",
+          "This sales order already has an active invoice. Void or fully credit the invoice before converting again.",
       };
     }
-    return { allowed: true, original: active, reason: "Previous invoice is credited." };
+    return { allowed: true, original: active, reason: "Previous invoice is fully credited." };
   }
   return {
     allowed: true,
@@ -264,7 +305,8 @@ export async function restoreArchivedInvoices(
         "archivedAt" = NULL,
         "lifecycleStatus" = CASE
           WHEN "voidedAt" IS NOT NULL THEN 'voided'
-          ELSE 'issued'
+          WHEN COALESCE("lifecycleStatus", 'issued') = 'credited' THEN 'credited'
+          ELSE COALESCE("lifecycleStatus", 'issued')
         END,
         "updatedAt" = CURRENT_TIMESTAMP
       WHERE shop = ${shop}
@@ -291,7 +333,7 @@ export async function restoreArchivedInvoices(
 
 export async function markInvoiceCredited(
   shop: string,
-  orderGid: string,
+  invoiceId: string,
 ): Promise<void> {
   await prisma.$executeRaw`
     UPDATE "OrderInvoiceStatus"
@@ -299,7 +341,7 @@ export async function markInvoiceCredited(
       "lifecycleStatus" = 'credited',
       "updatedAt" = CURRENT_TIMESTAMP
     WHERE shop = ${shop}
-      AND "orderGid" = ${orderGid}
+      AND id = ${invoiceId}
       AND "voidedAt" IS NULL
       AND COALESCE("lifecycleStatus", 'issued') = 'issued'
   `;

@@ -121,14 +121,11 @@ describe("current Sales Order entry points", () => {
       false,
     );
     assert.equal(
-      (exp.match(/fetchSalesOrderDocument\(/g) || []).length >= 4,
+      (exp.match(/fetchSalesOrderDocument\(/g) || []).length >= 3,
       true,
     );
     assert.match(exp, /loadIssuedInvoiceDocument/);
-    assert.match(
-      exp,
-      /fetchSalesOrderDocument\(admin, orderGid, \{\r?\n\s+asCreditNote: true/,
-    );
+    assert.match(exp, /loadIssuedCreditNoteDocument/);
     assert.match(
       exp,
       /fetchSalesOrderDocument\(admin, orderGid, \{ shop: session.shop \}\)/,

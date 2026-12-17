@@ -6,6 +6,7 @@ import {
   parseNumberSeriesDigits,
   widenStartingNumberPad,
   numberingFromSeries,
+  normalizeNumberSeriesEntry,
 } from "./number-series";
 import {
   loadNumberSeriesEntryForShop,
@@ -14,6 +15,8 @@ import {
   saveNumberSeriesEntryMode,
   saveNumberSeriesForShop,
 } from "./shop-settings.server";
+import { withBoundedDatabaseRetry } from "./db-retry.server";
+import { reserveDocumentNumber } from "./transaction-number.server";
 
 type NumberingSettings = {
   prefix: string;
@@ -469,7 +472,7 @@ export async function allocateSalesOrderDocumentNumber(
 
   for (let attempt = 0; attempt < 8; attempt++) {
     try {
-      return await prisma.$transaction(async (tx) => {
+      return await withBoundedDatabaseRetry(() => prisma.$transaction(async (tx) => {
         const assigned = await tx.salesOrderDocumentNumber.findUnique({
           where: {
             shop_templateId_orderGid: {
@@ -540,22 +543,26 @@ export async function allocateSalesOrderDocumentNumber(
           }
         }
 
-        // Always go forward from the high-water mark. Do not fill holes
-        // left by deleted orders (SO-0001 deleted → next is still last+1).
-        let sequence = Math.max(counter.nextValue, minNext);
-        for (let skip = 0; skip < 50; skip++) {
-          const taken = await tx.salesOrderDocumentNumber.findFirst({
-            where: {
-              shop,
-              sequence,
+        const reserved = await reserveDocumentNumber(tx, {
+          shop,
+          documentType: "sales-order",
+          entry: normalizeNumberSeriesEntry(
+            {
+              prefix,
+              suffix,
+              startingNumber: numbering.startingNumber,
             },
-            select: { id: true },
-          });
-          if (!taken) break;
-          sequence += 1;
-        }
-
-        const documentNumber = `${prefix}${String(sequence).padStart(padLength, "0")}${suffix}`;
+            {
+              prefix: "SO-",
+              startingNumber: "0001",
+              suffix: "",
+            },
+          ),
+          orderGid,
+          lifecycleStatus: "issued",
+        });
+        const sequence = reserved.sequence;
+        const documentNumber = reserved.documentNumber;
 
         await tx.salesOrderDocumentNumber.create({
           data: {
@@ -577,7 +584,7 @@ export async function allocateSalesOrderDocumentNumber(
         });
 
         return documentNumber;
-      });
+      }));
     } catch (error) {
       const code =
         error && typeof error === "object" && "code" in error

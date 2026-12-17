@@ -203,4 +203,438 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
 
     await prisma.$disconnect();
   });
+
+  it("keeps credit notes, replacement invoices, and 100-request issuance stable", async () => {
+    const prisma = (await import("../app/db.server.ts")).default;
+    const {
+      markOrderInvoicedWithSnapshot,
+      voidOrdersInvoice,
+      unmarkOrdersInvoiced,
+    } = await import("../app/order-invoice-status.server.ts");
+    const { restoreArchivedInvoices } = await import(
+      "../app/invoice-lifecycle.server.ts"
+    );
+    const { markOrderCreditNote } = await import(
+      "../app/order-credit-note-status.server.ts"
+    );
+    const { peekNextDocumentNumber } = await import(
+      "../app/transaction-number.server.ts"
+    );
+    const { validateSeriesSettingsAgainstFloor } = await import(
+      "../app/transaction-number.server.ts"
+    );
+
+    const shop = "lifecycle-b.myshopify.com";
+    const otherShop = "lifecycle-c.myshopify.com";
+    const orderGid = "gid://shopify/Order/1030";
+    await prisma.$executeRaw`DELETE FROM "OrderCreditNoteStatus" WHERE shop IN (${shop}, ${otherShop})`;
+    await prisma.$executeRaw`DELETE FROM "OrderInvoiceStatus" WHERE shop IN (${shop}, ${otherShop})`;
+    await prisma.$executeRaw`DELETE FROM "DocumentNumberReservation" WHERE shop IN (${shop}, ${otherShop})`;
+    await prisma.$executeRaw`DELETE FROM "DocumentNumberHighWater" WHERE shop IN (${shop}, ${otherShop})`;
+    await prisma.$executeRaw`DELETE FROM "InvoiceNumberHighWater" WHERE shop IN (${shop}, ${otherShop})`;
+    await prisma.$executeRaw`DELETE FROM "ShopSettings" WHERE shop IN (${shop}, ${otherShop})`;
+
+    const snapshot = (targetShop: string, gid: string) => ({
+      version: 1,
+      shop: targetShop,
+      orderGid: gid,
+      total: "680.50",
+      currencyCode: "EUR",
+      lineItems: [],
+    });
+
+    const issued: string[] = [];
+    for (let index = 1; index <= 4; index += 1) {
+      issued.push(
+        await markOrderInvoicedWithSnapshot(
+          shop,
+          `gid://shopify/Order/40${index}`,
+          snapshot(shop, `gid://shopify/Order/40${index}`),
+        ),
+      );
+    }
+    await markOrderInvoicedWithSnapshot(
+      shop,
+      orderGid,
+      snapshot(shop, orderGid),
+    );
+
+    const connectionSamples: number[] = [];
+    const started = Date.now();
+    const hundredDifferent = Promise.all(
+      Array.from({ length: 100 }, (_, index) => {
+        const gid = `gid://shopify/Order/9${String(index).padStart(3, "0")}`;
+        return markOrderInvoicedWithSnapshot(shop, gid, snapshot(shop, gid));
+      }),
+    );
+    const sampler = (async () => {
+      for (let i = 0; i < 8; i += 1) {
+        const rows = await prisma.$queryRaw<Array<{ n: number }>>`
+          SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE datname = current_database()
+        `;
+        connectionSamples.push(rows[0]?.n ?? 0);
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+    })();
+    const differentNumbers = await hundredDifferent;
+    await sampler;
+    const differentMs = Date.now() - started;
+    assert.equal(new Set(differentNumbers).size, 100);
+
+    const sameStarted = Date.now();
+    const hundredSame = await Promise.all(
+      Array.from({ length: 100 }, () =>
+        markOrderInvoicedWithSnapshot(
+          shop,
+          "gid://shopify/Order/9100",
+          snapshot(shop, "gid://shopify/Order/9100"),
+        ),
+      ),
+    );
+    const sameMs = Date.now() - sameStarted;
+    assert.equal(new Set(hundredSame).size, 1);
+
+    const raceStarted = Date.now();
+    const race = await Promise.all([
+      markOrderInvoicedWithSnapshot(
+        shop,
+        "gid://shopify/Order/9101",
+        snapshot(shop, "gid://shopify/Order/9101"),
+      ),
+      markOrderInvoicedWithSnapshot(
+        shop,
+        "gid://shopify/Order/9101",
+        snapshot(shop, "gid://shopify/Order/9101"),
+        { allowReplacement: true },
+      ),
+    ]);
+    assert.equal(new Set(race).size, 1);
+    const raceMs = Date.now() - raceStarted;
+
+    const settingsRace = await Promise.allSettled([
+      validateSeriesSettingsAgainstFloor({
+        shop,
+        documentType: "invoice",
+        entry: {
+          prefix: "INV-",
+          startingNumber: "0001",
+          suffix: "",
+          nextSequence: 1,
+        },
+      }),
+      markOrderInvoicedWithSnapshot(
+        shop,
+        "gid://shopify/Order/9102",
+        snapshot(shop, "gid://shopify/Order/9102"),
+      ),
+    ]);
+    assert.equal(settingsRace[0]?.status, "fulfilled");
+    assert.equal(
+      (settingsRace[0] as PromiseFulfilledResult<string | null>).value != null,
+      true,
+    );
+    assert.equal(settingsRace[1]?.status, "fulfilled");
+
+    await voidOrdersInvoice(shop, [orderGid]);
+    const originalCredit = await markOrderCreditNote(shop, orderGid, {
+      reason: "should fail because voided",
+    }).catch((error: Error) => error.message);
+    assert.match(String(originalCredit), /Voided invoices cannot create a credit note/);
+
+    const creditedOrder = "gid://shopify/Order/9200";
+    const creditedInvoice = await markOrderInvoicedWithSnapshot(
+      shop,
+      creditedOrder,
+      snapshot(shop, creditedOrder),
+    );
+    const creditedInvoiceId = (
+      await prisma.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "OrderInvoiceStatus"
+        WHERE shop = ${shop} AND "documentNumber" = ${creditedInvoice}
+      `
+    )[0]!.id;
+    const partial = await markOrderCreditNote(shop, creditedOrder, {
+      invoiceId: creditedInvoiceId,
+      amount: "100.00",
+      reason: "Partial credit",
+    });
+    const blockedReplacement = await markOrderInvoicedWithSnapshot(
+      shop,
+      creditedOrder,
+      snapshot(shop, creditedOrder),
+      { allowReplacement: true },
+    );
+    assert.equal(blockedReplacement, creditedInvoice);
+    const full = await markOrderCreditNote(shop, creditedOrder, {
+      invoiceId: creditedInvoiceId,
+      reason: "Remaining credit",
+    });
+    assert.notEqual(partial, full);
+    const duplicateFull = await markOrderCreditNote(shop, creditedOrder, {
+      invoiceId: creditedInvoiceId,
+      reason: "Duplicate full credit",
+    });
+    assert.equal(duplicateFull, full);
+    await assert.rejects(() =>
+      markOrderCreditNote(shop, creditedOrder, {
+        invoiceId: creditedInvoiceId,
+        amount: "1.00",
+      }),
+    );
+
+    const replacement = await markOrderInvoicedWithSnapshot(
+      shop,
+      creditedOrder,
+      snapshot(shop, creditedOrder),
+      { allowReplacement: true, correctionReason: "Fully credited" },
+    );
+    assert.notEqual(replacement, creditedInvoice);
+    const replacementId = (
+      await prisma.$queryRaw<Array<{ id: string; replacesInvoiceId: string | null }>>`
+        SELECT id, "replacesInvoiceId" FROM "OrderInvoiceStatus"
+        WHERE shop = ${shop} AND "documentNumber" = ${replacement}
+      `
+    )[0]!;
+    assert.equal(replacementId.replacesInvoiceId, creditedInvoiceId);
+    const replacementCredit = await markOrderCreditNote(shop, creditedOrder, {
+      invoiceId: replacementId.id,
+      reason: "Replacement credit",
+    });
+    const originalNotes = await prisma.$queryRaw<
+      Array<{ invoiceId: string; documentNumber: string }>
+    >`
+      SELECT "invoiceId", "documentNumber"
+      FROM "OrderCreditNoteStatus"
+      WHERE shop = ${shop} AND "invoiceId" = ${creditedInvoiceId}
+    `;
+    const replacementNotes = await prisma.$queryRaw<
+      Array<{ invoiceId: string }>
+    >`
+      SELECT "invoiceId" FROM "OrderCreditNoteStatus"
+      WHERE shop = ${shop} AND "documentNumber" = ${replacementCredit}
+    `;
+    assert.equal(originalNotes.every((row) => row.invoiceId === creditedInvoiceId), true);
+    assert.equal(replacementNotes[0]?.invoiceId, replacementId.id);
+
+    await unmarkOrdersInvoiced(shop, [creditedOrder]);
+    const archived = await prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM "OrderInvoiceStatus"
+      WHERE shop = ${shop} AND "orderGid" = ${creditedOrder} AND "archivedAt" IS NOT NULL
+    `;
+    const restoreRace = await Promise.all(
+      archived.map((row) => restoreArchivedInvoices(shop, [row.id])),
+    );
+    assert.equal(restoreRace.flat().some((row) => row.ok), true);
+
+    const other = await markOrderCreditNote(otherShop, creditedOrder, {
+      invoiceId: creditedInvoiceId,
+    }).catch((error: Error) => error.message);
+    assert.match(String(other), /invoice|Invoice|not found|Create an invoice/i);
+
+    const next = await peekNextDocumentNumber(shop, "invoice", {
+      prefix: "INV-",
+      startingNumber: "0001",
+      suffix: "",
+    });
+    const liveMax = await prisma.$queryRaw<Array<{ maxSeq: number | null }>>`
+      SELECT MAX(sequence) AS "maxSeq" FROM "OrderInvoiceStatus" WHERE shop = ${shop}
+    `;
+    assert.equal(next.sequence, (liveMax[0]?.maxSeq ?? 0) + 1);
+
+    const afterConnections = await prisma.$queryRaw<Array<{ n: number }>>`
+      SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE datname = current_database()
+    `;
+    console.log(
+      JSON.stringify({
+        differentMs,
+        sameMs,
+        raceMs,
+        maxConnectionsDuringBurst: Math.max(...connectionSamples, 0),
+        connectionsAfter: afterConnections[0]?.n ?? 0,
+      }),
+    );
+
+    await prisma.$disconnect();
+  });
+
+  it("keeps the mandatory invoice fixture continuous through replacement and restore", async () => {
+    const prisma = (await import("../app/db.server.ts")).default;
+    const {
+      markOrderInvoicedWithSnapshot,
+      voidOrdersInvoice,
+      unmarkOrdersInvoiced,
+      ensureInvoiceDocumentNumbers,
+    } = await import("../app/order-invoice-status.server.ts");
+    const { restoreArchivedInvoices } = await import(
+      "../app/invoice-lifecycle.server.ts"
+    );
+    const { peekNextDocumentNumber } = await import(
+      "../app/transaction-number.server.ts"
+    );
+    const { loadNumberSeriesForShop, saveNumberSeriesForShop } = await import(
+      "../app/shop-settings.server.ts"
+    );
+    const { markOrderDraft } = await import(
+      "../app/order-invoice-draft-status.server.ts"
+    );
+    const { markOrderPackingSlip } = await import(
+      "../app/order-packing-slip-status.server.ts"
+    );
+    const { markOrderReturn } = await import(
+      "../app/order-return-status.server.ts"
+    );
+    const { markOrderCreditNote } = await import(
+      "../app/order-credit-note-status.server.ts"
+    );
+
+    const shop = "lifecycle-fixture.myshopify.com";
+    await prisma.$executeRaw`DELETE FROM "OrderCreditNoteStatus" WHERE shop = ${shop}`;
+    await prisma.$executeRaw`DELETE FROM "OrderInvoiceStatus" WHERE shop = ${shop}`;
+    await prisma.$executeRaw`DELETE FROM "OrderInvoiceDraftStatus" WHERE shop = ${shop}`;
+    await prisma.$executeRaw`DELETE FROM "OrderPackingSlipStatus" WHERE shop = ${shop}`;
+    await prisma.$executeRaw`DELETE FROM "OrderReturnStatus" WHERE shop = ${shop}`;
+    await prisma.$executeRaw`DELETE FROM "DocumentNumberReservation" WHERE shop = ${shop}`;
+    await prisma.$executeRaw`DELETE FROM "DocumentNumberHighWater" WHERE shop = ${shop}`;
+    await prisma.$executeRaw`DELETE FROM "InvoiceNumberHighWater" WHERE shop = ${shop}`;
+    await prisma.$executeRaw`DELETE FROM "ShopSettings" WHERE shop = ${shop}`;
+
+    const series = await loadNumberSeriesForShop(shop);
+    await saveNumberSeriesForShop(shop, {
+      ...series,
+      invoice: {
+        ...series.invoice,
+        prefix: "INV-",
+        startingNumber: "000001",
+        suffix: "",
+      },
+    });
+
+    const snapshot = (orderGid: string) => ({
+      version: 1,
+      shop,
+      orderGid,
+      total: "680.50",
+      currencyCode: "EUR",
+      lineItems: [],
+    });
+    const issued: string[] = [];
+    for (let index = 1; index <= 4; index += 1) {
+      const orderGid = `gid://shopify/Order/50${index}`;
+      issued.push(
+        await markOrderInvoicedWithSnapshot(shop, orderGid, snapshot(orderGid)),
+      );
+    }
+    const original = issued[3]!;
+    const originalOrder = "gid://shopify/Order/504";
+    const peekInvoice = () =>
+      peekNextDocumentNumber(shop, "invoice", {
+        prefix: "INV-",
+        startingNumber: "000001",
+        suffix: "",
+      });
+    const nextBefore = await peekInvoice();
+    assert.equal(nextBefore.sequence, issued.length + 1);
+
+    await unmarkOrdersInvoiced(shop, [originalOrder]);
+    const archiveOnly = await markOrderInvoicedWithSnapshot(
+      shop,
+      originalOrder,
+      snapshot(originalOrder),
+    );
+    assert.equal(archiveOnly, original);
+    await restoreArchivedInvoices(
+      shop,
+      (
+        await prisma.$queryRaw<Array<{ id: string }>>`
+          SELECT id FROM "OrderInvoiceStatus"
+          WHERE shop = ${shop} AND "orderGid" = ${originalOrder}
+        `
+      ).map((row) => row.id),
+    );
+
+    await voidOrdersInvoice(shop, [originalOrder]);
+    await unmarkOrdersInvoiced(shop, [originalOrder]);
+    const webhookReplay = await markOrderInvoicedWithSnapshot(
+      shop,
+      originalOrder,
+      snapshot(originalOrder),
+    );
+    assert.equal(webhookReplay, original);
+    const replacement = await markOrderInvoicedWithSnapshot(
+      shop,
+      originalOrder,
+      snapshot(originalOrder),
+      { allowReplacement: true, correctionReason: "Original invoice voided" },
+    );
+    assert.notEqual(replacement, original);
+    const nextAfterReplacement = await peekInvoice();
+    assert.equal(nextAfterReplacement.sequence, nextBefore.sequence + 1);
+
+    const originalRow = (
+      await prisma.$queryRaw<
+        Array<{ id: string; documentNumber: string; voidedAt: Date | null }>
+      >`
+        SELECT id, "documentNumber", "voidedAt"
+        FROM "OrderInvoiceStatus"
+        WHERE shop = ${shop}
+          AND "orderGid" = ${originalOrder}
+          AND "documentNumber" = ${original}
+      `
+    )[0]!;
+    const restored = await restoreArchivedInvoices(shop, [originalRow.id]);
+    assert.equal(restored[0]?.ok, true);
+    const originalAfter = (
+      await prisma.$queryRaw<
+        Array<{ documentNumber: string; voidedAt: Date | null }>
+      >`
+        SELECT "documentNumber", "voidedAt"
+        FROM "OrderInvoiceStatus"
+        WHERE shop = ${shop} AND id = ${originalRow.id}
+      `
+    )[0]!;
+    assert.equal(originalAfter.documentNumber, original);
+    assert.equal(Boolean(originalAfter.voidedAt), true);
+    const nextAfterRestore = await peekInvoice();
+    assert.equal(nextAfterRestore.sequence, nextAfterReplacement.sequence);
+
+    const beforePrint = await peekInvoice();
+    await ensureInvoiceDocumentNumbers(shop, [originalOrder]);
+    const afterPrint = await peekInvoice();
+    assert.equal(afterPrint.sequence, beforePrint.sequence);
+
+    const draft = await markOrderDraft(shop, "gid://shopify/Order/draft-1");
+    const packing = await markOrderPackingSlip(shop, "gid://shopify/Order/pack-1");
+    const returned = await markOrderReturn(shop, "gid://shopify/Order/ret-1");
+    const creditInvoiceOrder = "gid://shopify/Order/501";
+    const credit = await markOrderCreditNote(shop, creditInvoiceOrder, {
+      reason: "Fixture credit",
+    });
+    assert.equal(Boolean(draft), true);
+    assert.equal(Boolean(packing), true);
+    assert.equal(Boolean(credit), true);
+    const reservations = await prisma.$queryRaw<
+      Array<{ documentType: string; documentNumber: string }>
+    >`
+      SELECT "documentType", "documentNumber"
+      FROM "DocumentNumberReservation"
+      WHERE shop = ${shop}
+        AND "documentNumber" IN (${draft}, ${packing}, ${credit})
+    `;
+    assert.equal(
+      reservations.map((row) => row.documentType).sort().join(","),
+      "credit-note,draft,packing-slip",
+    );
+    if (returned) {
+      const returnReservation = await prisma.$queryRaw<Array<{ documentType: string }>>`
+        SELECT "documentType"
+        FROM "DocumentNumberReservation"
+        WHERE shop = ${shop}
+          AND "documentType" = 'return'
+          AND "documentNumber" = ${returned}
+      `;
+      assert.equal(returnReservation[0]?.documentType, "return");
+    }
+
+    await prisma.$disconnect();
+  });
 });

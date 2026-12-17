@@ -546,7 +546,7 @@ describe("invoice issuance guards and snapshots", () => {
     assert.match(issuance, /markOrderInvoicedWithSnapshot/);
     assert.match(status, /prisma\.\$transaction/);
     assert.match(status, /"financialSnapshot"/);
-    assert.match(status, /pg_advisory_xact_lock/);
+    assert.match(status, /pg_try_advisory_xact_lock/);
   });
 
   it("26 credit notes still use the credit-note policy", () => {
@@ -566,8 +566,9 @@ describe("invoice issuance guards and snapshots", () => {
     const webhook = readFileSync("app/routes/webhooks.orders.paid.tsx", "utf8");
     const sync = readFileSync("app/invoice-order-number-sync.server.ts", "utf8");
     assert.match(webhook, /issueInvoiceFromCurrentSalesOrder/);
-    assert.match(sync, /captureInvoiceFinancialSnapshot/);
-    assert.match(sync, /alreadyInvoiced/);
+    assert.match(sync, /issueInvoiceFromCurrentSalesOrder/);
+    assert.match(sync, /previouslyInvoiced/);
+    assert.doesNotMatch(sync, /clearAllInvoiceDocumentNumbers/);
   });
 });
 

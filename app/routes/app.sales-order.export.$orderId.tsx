@@ -7,7 +7,10 @@ import {
   loadDocumentTemplateSettings,
   loadSalesOrderTemplateSettings,
 } from "../sales-order-document.server";
-import { loadIssuedInvoiceDocument } from "../invoice-issuance.server";
+import {
+  loadIssuedCreditNoteDocument,
+  loadIssuedInvoiceDocument,
+} from "../invoice-issuance.server";
 import { fetchDraftOrderDocument } from "../shopify-draft-orders.server";
 import {
   getSalesOrderDocumentDetails,
@@ -31,7 +34,12 @@ import {
   ensureInvoiceDocumentNumbers,
   getInvoicedMetaByOrderGids,
 } from "../order-invoice-status.server";
-import { getCreditNoteMetaByOrderGids, ensureCreditNoteDocumentNumbers } from "../order-credit-note-status.server";
+import {
+  ensureCreditNoteDocumentNumbers,
+  getCreditNoteMetaByInvoiceId,
+  getCreditNoteMetaByOrderGids,
+} from "../order-credit-note-status.server";
+import { loadInvoiceById } from "../invoice-lifecycle.server";
 import { ensurePackingSlipDocumentNumbers, getPackingSlipMetaByOrderGids } from "../order-packing-slip-status.server";
 import {
   ensureReturnDocumentNumbers,
@@ -197,9 +205,9 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     const salesOrderTemplateId = resolveSalesOrderTemplateId(shopSelectedSo);
 
     const [order, template] = await Promise.all([
-      fetchSalesOrderDocument(admin, orderGid, {
-        asCreditNote: true,
+      loadIssuedCreditNoteDocument(admin, orderGid, {
         shop: session.shop,
+        invoiceId: url.searchParams.get("invoiceId"),
       }),
       loadDocumentTemplateSettings(
         session.shop,
@@ -216,6 +224,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       );
     }
 
+    const requestedInvoiceId = url.searchParams.get("invoiceId");
+    const requestedInvoice = requestedInvoiceId
+      ? await loadInvoiceById(session.shop, requestedInvoiceId)
+      : null;
     const [creditMeta, invoiceMeta, soNumbers] = await Promise.all([
       getCreditNoteMetaByOrderGids(session.shop, [order.id]),
       getInvoicedMetaByOrderGids(session.shop, [order.id]),
@@ -225,7 +237,9 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
         [order.id],
       ),
     ]);
-    const currentCredit = creditMeta.get(order.id);
+    const currentCredit = requestedInvoiceId
+      ? await getCreditNoteMetaByInvoiceId(session.shop, requestedInvoiceId)
+      : creditMeta.get(order.id);
     if (!currentCredit) {
       return Response.json(
         { ok: false, error: "Credit note not found for this order" },
@@ -233,13 +247,15 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       );
     }
 
-    const currentInvoice = invoiceMeta.get(order.id);
+    const currentInvoice = requestedInvoice ?? invoiceMeta.get(order.id);
 
     const documentNumber =
       currentCredit.documentNumber ||
-      (
-        await ensureCreditNoteDocumentNumbers(session.shop, [order.id])
-      ).get(order.id) ||
+      (requestedInvoiceId
+        ? ""
+        : (
+            await ensureCreditNoteDocumentNumbers(session.shop, [order.id])
+          ).get(order.id)) ||
       order.name;
     const documentDate =
       currentCredit.convertedAt?.toISOString() || order.createdAt;

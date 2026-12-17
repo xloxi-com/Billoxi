@@ -80,7 +80,7 @@ describe("invoice lifecycle and continuous numbering fixtures", () => {
     assert.match(status, /archiveInvoicesForOrders/);
     assert.match(list, /Invoice archived/);
     assert.match(list, /restore-invoice/);
-    assert.match(list, /can be archived later/);
+    assert.match(list, /Archive \/ Remove from List/);
   });
 
   it("replacement issuance is explicit and webhooks do not auto-reinvoice", () => {
@@ -88,7 +88,7 @@ describe("invoice lifecycle and continuous numbering fixtures", () => {
     const webhook = readFileSync("app/routes/webhooks.orders.paid.tsx", "utf8");
     const convert = readFileSync("app/routes/app.sales-order.$orderId.tsx", "utf8");
     assert.match(issuance, /allowReplacement/);
-    assert.match(issuance, /pickInvoiceForLegacyLink/);
+    assert.match(issuance, /pickCurrentInvoice/);
     assert.doesNotMatch(webhook, /allowReplacement:\s*true/);
     assert.match(convert, /allowReplacement: true/);
   });
@@ -96,7 +96,14 @@ describe("invoice lifecycle and continuous numbering fixtures", () => {
   it("central engine is the numbering source for supported document types", () => {
     const engine = readFileSync("app/transaction-number.server.ts", "utf8");
     assert.match(engine, /DocumentNumberReservation/);
-    assert.match(engine, /pg_advisory_xact_lock/);
+    assert.match(engine, /pg_try_advisory_xact_lock/);
+    const invoiceSync = readFileSync(
+      "app/invoice-order-number-sync.server.ts",
+      "utf8",
+    );
+    assert.doesNotMatch(invoiceSync, /clearAllInvoiceDocumentNumbers/);
+    assert.match(invoiceSync, /issueInvoiceFromCurrentSalesOrder/);
+    assert.match(invoiceSync, /ensureInvoiceDocumentNumbers/);
     for (const type of [
       "sales-order",
       "invoice",

@@ -15,11 +15,17 @@ import {
   getInvoicedMetaByOrderGids,
   loadInvoicesForOrder,
   markOrderInvoicedWithSnapshot,
-  pickInvoiceForLegacyLink,
 } from "./order-invoice-status.server";
-import { loadInvoiceById } from "./invoice-lifecycle.server";
+import { loadInvoiceById, pickCurrentInvoice } from "./invoice-lifecycle.server";
 import { invalidateSalesOrdersCache } from "./sales-orders.server";
-import type { SalesOrderDocumentData } from "./sales-order-document";
+import {
+  adaptDocumentForCreditNote,
+  type SalesOrderDocumentData,
+} from "./sales-order-document";
+import {
+  getCreditNoteMetaByInvoiceId,
+  getCreditNoteMetaByOrderGids,
+} from "./order-credit-note-status.server";
 
 type AdminClient = {
   graphql: (
@@ -203,7 +209,7 @@ export async function loadIssuedInvoiceDocument(
   const history = await loadInvoicesForOrder(options.shop, orderGid);
   const requested = options.invoiceId
     ? await loadInvoiceById(options.shop, options.invoiceId)
-    : pickInvoiceForLegacyLink(history);
+    : pickCurrentInvoice(history);
   if (options.invoiceId && (!requested || requested.orderGid !== orderGid)) {
     return null;
   }
@@ -234,7 +240,50 @@ export async function loadIssuedInvoiceDocument(
       dataPolicy: "issued-invoice",
     });
   }
-  return applyInvoiceFinancialSnapshot(live, snapshot);
+  const rendered = applyInvoiceFinancialSnapshot(live, snapshot);
+  if (!requested?.id) return rendered;
+  const { invoiceCreditedAmount } = await import("./invoice-lifecycle.server");
+  const { applyIssuedCreditNotesToOutstanding } = await import(
+    "./invoice-financial-snapshot"
+  );
+  const credited = await invoiceCreditedAmount(options.shop, requested.id);
+  return applyIssuedCreditNotesToOutstanding(rendered, credited, snapshot);
+}
+
+export async function loadIssuedCreditNoteDocument(
+  admin: AdminClient,
+  orderGid: string,
+  options: { shop: string; invoiceId?: string | null },
+): Promise<SalesOrderDocumentData | null> {
+  const invoiceMeta = options.invoiceId
+    ? await loadInvoiceById(options.shop, options.invoiceId)
+    : pickCurrentInvoice(await loadInvoicesForOrder(options.shop, orderGid));
+  if (options.invoiceId && (!invoiceMeta || invoiceMeta.orderGid !== orderGid)) {
+    return null;
+  }
+  const credit = invoiceMeta?.id
+    ? await getCreditNoteMetaByInvoiceId(options.shop, invoiceMeta.id)
+    : (await getCreditNoteMetaByOrderGids(options.shop, [orderGid])).get(orderGid) ??
+      null;
+  if (!credit) return null;
+  const invoice = await loadIssuedInvoiceDocument(admin, orderGid, {
+    shop: options.shop,
+    invoiceId: credit.invoiceId || invoiceMeta?.id,
+  });
+  if (!invoice) return null;
+  const creditAmount = credit.creditAmount || invoice.total;
+  const adapted = adaptDocumentForCreditNote(
+    {
+      ...invoice,
+      refundedAmount: creditAmount,
+    },
+    null,
+  );
+  return {
+    ...adapted,
+    documentNumber: credit.documentNumber || adapted.documentNumber,
+    orderNote: credit.reason || adapted.orderNote,
+  };
 }
 
 export async function overlayInvoiceSnapshotListTotals<

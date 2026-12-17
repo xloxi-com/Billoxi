@@ -391,10 +391,10 @@ const BULK_CONFIRM_COPY: Record<
     confirm: "Download",
   },
   "delete-invoice": {
-    title: "Delete invoice?",
+    title: "Archive / Remove from List?",
     message:
       "Issued invoices are removed from the active list and archived. The invoice number, financial snapshot, payments, and audit history stay on record. Drafts are deleted permanently.",
-    confirm: "Archive",
+    confirm: "Archive / Remove from List",
   },
   "delete-credit-note": {
     title: "Delete credit note?",
@@ -1287,13 +1287,6 @@ export default function SalesOrderPage() {
     const numericId = orderGid.includes("/")
       ? orderGid.split("/").pop() || orderGid
       : orderGid;
-    if (isCreditNoteList) {
-      const params = new URLSearchParams({
-        template:
-          data.creditNoteTemplateId || "credit-standard",
-      });
-      return `/app/credit-note/${encodeURIComponent(numericId)}?${params.toString()}`;
-    }
     if (isPackingSlipList) {
       const params = new URLSearchParams({
         template:
@@ -1324,6 +1317,16 @@ export default function SalesOrderPage() {
       );
       if (selected?.invoiceId) params.set("invoiceId", selected.invoiceId);
       return `/app/invoice/${encodeURIComponent(numericId)}?${params.toString()}`;
+    }
+    if (isCreditNoteList) {
+      const params = new URLSearchParams({
+        template: data.creditNoteTemplateId || "credit-standard",
+      });
+      const selected = orders.find(
+        (row) => row.id === orderGid || row.id.endsWith(`/${numericId}`),
+      );
+      if (selected?.invoiceId) params.set("invoiceId", selected.invoiceId);
+      return `/app/credit-note/${encodeURIComponent(numericId)}?${params.toString()}`;
     }
     const params = new URLSearchParams({
       template: getSelectedTemplateId(
@@ -2199,7 +2202,7 @@ export default function SalesOrderPage() {
       });
     } else {
       actions.push({
-        content: t("common.delete"),
+        content: "Archive / Remove from List",
         onAction: () => setConfirmAction("delete-invoice"),
         disabled: isBusy || !canDeleteInvoice,
         destructive: true,

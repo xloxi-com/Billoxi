@@ -146,6 +146,38 @@ function invoiceOutstandingFromPaid(
   return computedBalance.startsWith("-") ? "0.00" : computedBalance;
 }
 
+export function applyIssuedCreditNotesToOutstanding(
+  document: SalesOrderDocumentData,
+  creditedAmount: string,
+  snapshot: InvoiceFinancialSnapshot,
+): SalesOrderDocumentData {
+  const credited = creditedAmount || "0.00";
+  if (!moneyGreaterThan(credited, "0.00", snapshot.currencyCode)) {
+    return document;
+  }
+  const refundedSinceIssue =
+    subtractMoney(
+      document.refundedAmount || "0.00",
+      snapshot.issueRefundedAmount || "0.00",
+      snapshot.currencyCode,
+    ) || "0.00";
+  const unappliedCredit = moneyGreaterThan(
+    credited,
+    refundedSinceIssue,
+    snapshot.currencyCode,
+  )
+    ? subtractMoney(credited, refundedSinceIssue, snapshot.currencyCode) ||
+      credited
+    : "0.00";
+  const nextBalance =
+    subtractMoney(document.balanceDue || "0.00", unappliedCredit, snapshot.currencyCode) ||
+    "0.00";
+  return {
+    ...document,
+    balanceDue: nextBalance.startsWith("-") ? "0.00" : nextBalance,
+  };
+}
+
 export function applyInvoiceFinancialSnapshot(
   live: SalesOrderDocumentData | null,
   snapshot: InvoiceFinancialSnapshot,

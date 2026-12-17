@@ -10,6 +10,8 @@ import {
   type NumberSeriesEntry,
 } from "./number-series";
 import { loadNumberSeriesEntryForShop, raiseNumberSeriesNextSequence } from "./shop-settings.server";
+import { withBoundedDatabaseRetry } from "./db-retry.server";
+import { reserveDocumentNumber } from "./transaction-number.server";
 
 type OrderGidRow = { orderGid: string };
 
@@ -90,24 +92,6 @@ async function getMaxPackingSlipDigitWidth(
     if (digits.length > width) width = digits.length;
   }
   return width;
-}
-
-async function allocateNextPackingSlipNumber(
-  shop: string,
-  series: NumberSeriesEntry,
-): Promise<{ sequence: number; documentNumber: string }> {
-  const entry = packingSlipSeriesEntry(series);
-  const last = await getLastPackingSlipSequence(shop);
-  const sequence = resolveNumberSeriesNextSequence(entry, last);
-  const digitWidth = await getMaxPackingSlipDigitWidth(shop, entry, last);
-  const paddedEntry = {
-    ...entry,
-    startingNumber: widenStartingNumberPad(entry.startingNumber, digitWidth),
-  };
-  return {
-    sequence,
-    documentNumber: formatNumberSeriesValue(paddedEntry, sequence),
-  };
 }
 
 function isUniqueConflict(error: unknown): boolean {
@@ -419,57 +403,74 @@ export async function markOrderPackingSlip(shop: string, orderGid: string) {
   }
 
   for (let attempt = 0; attempt < 8; attempt += 1) {
-    const { sequence, documentNumber } = await allocateNextPackingSlipNumber(
-      shop,
-      series,
-    );
     try {
-      if (existing[0]) {
-        const updated = await prisma.$executeRaw`
-          UPDATE "OrderPackingSlipStatus"
-          SET
-            sequence = ${sequence},
-            "documentNumber" = COALESCE("documentNumber", ${documentNumber}),
-            "convertedAt" = CURRENT_TIMESTAMP,
-            "updatedAt" = CURRENT_TIMESTAMP
-          WHERE shop = ${shop}
-            AND "orderGid" = ${orderGid}
-        `;
-        if (Number(updated) > 0) {
-          await raiseNumberSeriesNextSequence(shop, "packing-slip", sequence + 1);
-          return documentNumber;
-        }
-        const after = await prisma.$queryRaw<
-          Array<{ documentNumber: string | null }>
-        >`
-          SELECT "documentNumber"
-          FROM "OrderPackingSlipStatus"
-          WHERE shop = ${shop}
-            AND "orderGid" = ${orderGid}
-          LIMIT 1
-        `;
-        if (after[0]?.documentNumber) return after[0].documentNumber;
-        continue;
+      const allocated = await withBoundedDatabaseRetry(() =>
+        prisma.$transaction(async (tx) => {
+          const current = await tx.$queryRaw<
+            Array<{ id: string; documentNumber: string | null }>
+          >`
+            SELECT id, "documentNumber"
+            FROM "OrderPackingSlipStatus"
+            WHERE shop = ${shop}
+              AND "orderGid" = ${orderGid}
+            LIMIT 1
+            FOR UPDATE
+          `;
+          if (current[0]?.documentNumber) {
+            return {
+              sequence: null as number | null,
+              documentNumber: current[0].documentNumber,
+            };
+          }
+          const documentId = current[0]?.id ?? randomUUID();
+          const reserved = await reserveDocumentNumber(tx, {
+            shop,
+            documentType: "packing-slip",
+            entry: packingSlipSeriesEntry(series),
+            documentId,
+            orderGid,
+            lifecycleStatus: "issued",
+          });
+          if (current[0]) {
+            await tx.$executeRaw`
+              UPDATE "OrderPackingSlipStatus"
+              SET
+                sequence = ${reserved.sequence},
+                "documentNumber" = ${reserved.documentNumber},
+                "convertedAt" = CURRENT_TIMESTAMP,
+                "updatedAt" = CURRENT_TIMESTAMP
+              WHERE shop = ${shop}
+                AND id = ${current[0].id}
+            `;
+          } else {
+            await tx.$executeRaw`
+              INSERT INTO "OrderPackingSlipStatus" (
+                id, shop, "orderGid", "convertedAt", sequence, "documentNumber",
+                "createdAt", "updatedAt"
+              )
+              VALUES (
+                ${documentId},
+                ${shop},
+                ${orderGid},
+                CURRENT_TIMESTAMP,
+                ${reserved.sequence},
+                ${reserved.documentNumber},
+                CURRENT_TIMESTAMP,
+                CURRENT_TIMESTAMP
+              )
+            `;
+          }
+          return reserved;
+        }),
+      );
+      if (allocated.sequence != null) {
+        await raiseNumberSeriesNextSequence(
+          shop,
+          "packing-slip",
+          allocated.sequence + 1,
+        );
       }
-
-      await prisma.$executeRaw`
-        INSERT INTO "OrderPackingSlipStatus" (
-          id, shop, "orderGid", "convertedAt", sequence, "documentNumber",
-          "createdAt", "updatedAt"
-        )
-        VALUES (
-          ${randomUUID()},
-          ${shop},
-          ${orderGid},
-          CURRENT_TIMESTAMP,
-          ${sequence},
-          ${documentNumber},
-          CURRENT_TIMESTAMP,
-          CURRENT_TIMESTAMP
-        )
-      `;
-      await raiseNumberSeriesNextSequence(shop, "packing-slip", sequence + 1);
-      return documentNumber;
+      return allocated.documentNumber;
     } catch (error) {
       if (isUniqueConflict(error)) continue;
       throw error;

@@ -3,13 +3,12 @@ import { Prisma } from "@prisma/client";
 
 import prisma from "./db.server";
 import {
-  formatNumberSeriesValue,
   normalizeNumberSeriesEntry,
-  resolveNumberSeriesNextSequence,
-  widenStartingNumberPad,
   type NumberSeriesEntry,
 } from "./number-series";
 import { loadNumberSeriesEntryForShop, raiseNumberSeriesNextSequence } from "./shop-settings.server";
+import { withBoundedDatabaseRetry } from "./db-retry.server";
+import { reserveDocumentNumber } from "./transaction-number.server";
 
 type OrderGidRow = { orderGid: string };
 
@@ -64,48 +63,6 @@ export async function getLastDraftAllocatedSequence(
   shop: string,
 ): Promise<number | null> {
   return getLastDraftSequence(shop);
-}
-
-async function getMaxDraftDigitWidth(
-  shop: string,
-  entry: NumberSeriesEntry,
-  lastSequence: number | null,
-): Promise<number> {
-  const rows = await prisma.$queryRaw<Array<{ documentNumber: string | null }>>`
-    SELECT "documentNumber"
-    FROM "OrderInvoiceDraftStatus"
-    WHERE shop = ${shop}
-      AND "documentNumber" IS NOT NULL
-  `;
-  let width = Math.max(
-    entry.startingNumber.replace(/\D/g, "").length,
-    String(lastSequence ?? 0).length,
-    1,
-  );
-  for (const row of rows) {
-    if (!row.documentNumber) continue;
-    const digits = row.documentNumber.replace(/\D/g, "");
-    if (digits.length > width) width = digits.length;
-  }
-  return width;
-}
-
-async function allocateNextDraftNumber(
-  shop: string,
-  series: NumberSeriesEntry,
-): Promise<{ sequence: number; documentNumber: string }> {
-  const entry = draftSeriesEntry(series);
-  const last = await getLastDraftSequence(shop);
-  const sequence = resolveNumberSeriesNextSequence(entry, last);
-  const digitWidth = await getMaxDraftDigitWidth(shop, entry, last);
-  const paddedEntry = {
-    ...entry,
-    startingNumber: widenStartingNumberPad(entry.startingNumber, digitWidth),
-  };
-  return {
-    sequence,
-    documentNumber: formatNumberSeriesValue(paddedEntry, sequence),
-  };
 }
 
 function isUniqueConflict(error: unknown): boolean {
@@ -367,59 +324,72 @@ export async function markOrderDraft(shop: string, orderGid: string) {
     return existing[0].documentNumber;
   }
 
-  const series = await loadNumberSeriesEntryForShop(shop, "draft");
+  const series = draftSeriesEntry(await loadNumberSeriesEntryForShop(shop, "draft"));
   for (let attempt = 0; attempt < 8; attempt += 1) {
-    const { sequence, documentNumber } = await allocateNextDraftNumber(
-      shop,
-      series,
-    );
     try {
-      if (existing[0]) {
-        const updated = await prisma.$executeRaw`
-          UPDATE "OrderInvoiceDraftStatus"
-          SET
-            sequence = ${sequence},
-            "documentNumber" = COALESCE("documentNumber", ${documentNumber}),
-            "draftedAt" = CURRENT_TIMESTAMP,
-            "updatedAt" = CURRENT_TIMESTAMP
-          WHERE shop = ${shop}
-            AND "orderGid" = ${orderGid}
-        `;
-        if (Number(updated) > 0) {
-          await raiseNumberSeriesNextSequence(shop, "draft", sequence + 1);
-          return documentNumber;
-        }
-        const after = await prisma.$queryRaw<
-          Array<{ documentNumber: string | null }>
-        >`
-          SELECT "documentNumber"
-          FROM "OrderInvoiceDraftStatus"
-          WHERE shop = ${shop}
-            AND "orderGid" = ${orderGid}
-          LIMIT 1
-        `;
-        if (after[0]?.documentNumber) return after[0].documentNumber;
-        continue;
+      const allocated = await withBoundedDatabaseRetry(() =>
+        prisma.$transaction(async (tx) => {
+          const current = await tx.$queryRaw<
+            Array<{ id: string; documentNumber: string | null }>
+          >`
+            SELECT id, "documentNumber"
+            FROM "OrderInvoiceDraftStatus"
+            WHERE shop = ${shop}
+              AND "orderGid" = ${orderGid}
+            LIMIT 1
+            FOR UPDATE
+          `;
+          if (current[0]?.documentNumber) {
+            return {
+              sequence: null as number | null,
+              documentNumber: current[0].documentNumber,
+            };
+          }
+          const documentId = current[0]?.id ?? randomUUID();
+          const reserved = await reserveDocumentNumber(tx, {
+            shop,
+            documentType: "draft",
+            entry: series,
+            documentId,
+            orderGid,
+            lifecycleStatus: "issued",
+          });
+          if (current[0]) {
+            await tx.$executeRaw`
+              UPDATE "OrderInvoiceDraftStatus"
+              SET
+                sequence = ${reserved.sequence},
+                "documentNumber" = ${reserved.documentNumber},
+                "draftedAt" = CURRENT_TIMESTAMP,
+                "updatedAt" = CURRENT_TIMESTAMP
+              WHERE shop = ${shop}
+                AND id = ${current[0].id}
+            `;
+          } else {
+            await tx.$executeRaw`
+              INSERT INTO "OrderInvoiceDraftStatus" (
+                id, shop, "orderGid", "draftedAt", sequence, "documentNumber",
+                "createdAt", "updatedAt"
+              )
+              VALUES (
+                ${documentId},
+                ${shop},
+                ${orderGid},
+                CURRENT_TIMESTAMP,
+                ${reserved.sequence},
+                ${reserved.documentNumber},
+                CURRENT_TIMESTAMP,
+                CURRENT_TIMESTAMP
+              )
+            `;
+          }
+          return reserved;
+        }),
+      );
+      if (allocated.sequence != null) {
+        await raiseNumberSeriesNextSequence(shop, "draft", allocated.sequence + 1);
       }
-
-      await prisma.$executeRaw`
-        INSERT INTO "OrderInvoiceDraftStatus" (
-          id, shop, "orderGid", "draftedAt", sequence, "documentNumber",
-          "createdAt", "updatedAt"
-        )
-        VALUES (
-          ${randomUUID()},
-          ${shop},
-          ${orderGid},
-          CURRENT_TIMESTAMP,
-          ${sequence},
-          ${documentNumber},
-          CURRENT_TIMESTAMP,
-          CURRENT_TIMESTAMP
-        )
-      `;
-      await raiseNumberSeriesNextSequence(shop, "draft", sequence + 1);
-      return documentNumber;
+      return allocated.documentNumber;
     } catch (error) {
       if (isUniqueConflict(error)) {
         const after = await prisma.$queryRaw<

@@ -27,6 +27,11 @@ import {
   reserveDocumentNumber,
 } from "./transaction-number.server";
 import {
+  RetryableDatabaseError,
+  isRetryableDatabaseError,
+  withBoundedDatabaseRetry,
+} from "./db-retry.server";
+import {
   archiveInvoicesForOrders,
   canIssueReplacementInvoice,
   loadInvoicesForOrder,
@@ -70,6 +75,7 @@ export type InvoicedOrderMeta = {
 
 function mapInvoicedMetaRow(row: OrderInvoiceNumberRow): InvoicedOrderMeta {
   return {
+    id: row.id,
     invoicedAt: row.invoicedAt,
     createdAt: row.createdAt ?? row.invoicedAt,
     updatedAt: row.updatedAt ?? row.invoicedAt,
@@ -413,6 +419,8 @@ export async function ensureInvoiceDocumentNumbers(
         const sequence = nextSequence;
         const documentNumber = formatNumberSeriesValue(paddedEntry, sequence);
         try {
+          const invoiceId = meta.get(orderGid)?.id;
+          if (!invoiceId) break;
           const updated = await prisma.$executeRaw`
             UPDATE "OrderInvoiceStatus"
             SET
@@ -420,7 +428,7 @@ export async function ensureInvoiceDocumentNumbers(
               "documentNumber" = ${documentNumber},
               "updatedAt" = CURRENT_TIMESTAMP
             WHERE shop = ${shop}
-              AND "orderGid" = ${orderGid}
+              AND id = ${invoiceId}
               AND "documentNumber" IS NULL
           `;
           if (Number(updated) > 0) {
@@ -435,7 +443,7 @@ export async function ensureInvoiceDocumentNumbers(
             SELECT "documentNumber"
             FROM "OrderInvoiceStatus"
             WHERE shop = ${shop}
-              AND "orderGid" = ${orderGid}
+              AND id = ${invoiceId}
             LIMIT 1
           `;
           if (existing[0]?.documentNumber) {
@@ -465,130 +473,94 @@ export async function ensureInvoiceDocumentNumbers(
   return numbers;
 }
 
-async function assignInvoiceNumberToOrder(
-  shop: string,
-  orderGid: string,
-  series: NumberSeriesEntry,
-): Promise<string | null> {
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    const { sequence, documentNumber } = await allocateNextInvoiceNumber(
-      shop,
-      series,
-    );
+/** Mark a Shopify order as invoiced and assign an INV- document number. */
+export async function markOrderInvoiced(shop: string, orderGid: string) {
+  const series = invoiceSeriesEntry(
+    await loadNumberSeriesEntryForShop(shop, "invoice"),
+  );
 
-    try {
-      const updated = await prisma.$executeRaw`
-        UPDATE "OrderInvoiceStatus"
-        SET
-          sequence = ${sequence},
-          "documentNumber" = ${documentNumber},
-          "updatedAt" = CURRENT_TIMESTAMP
-        WHERE shop = ${shop}
-          AND "orderGid" = ${orderGid}
-          AND "documentNumber" IS NULL
+  const issued = await withBoundedDatabaseRetry(() =>
+    prisma.$transaction(async (tx) => {
+      const lockRows = await tx.$queryRaw<Array<{ locked: boolean }>>`
+        SELECT pg_try_advisory_xact_lock(hashtext(${`billoxi-invoice:${shop}:${orderGid}`})) AS locked
       `;
-      if (Number(updated) > 0) {
-        await raiseNumberSeriesNextSequence(shop, "invoice", sequence + 1);
-        await persistInvoiceNumberHighWater(shop, sequence);
-        return documentNumber;
+      if (!lockRows[0]?.locked) {
+        throw new RetryableDatabaseError("advisory lock busy");
       }
 
-      const existing = await prisma.$queryRaw<
-        Array<{ documentNumber: string | null }>
+      const existing = await tx.$queryRaw<
+        Array<{ id: string; documentNumber: string | null }>
       >`
-        SELECT "documentNumber"
+        SELECT id, "documentNumber"
         FROM "OrderInvoiceStatus"
         WHERE shop = ${shop}
           AND "orderGid" = ${orderGid}
-        LIMIT 1
+        ORDER BY "invoicedAt" DESC
+        FOR UPDATE
       `;
-      return existing[0]?.documentNumber ?? null;
-    } catch (error) {
-      // Unique conflict on sequence/documentNumber — retry with next value.
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === "P2002"
-      ) {
-        continue;
+      const current = existing.find((row) => row.documentNumber) ?? existing[0];
+      if (current?.documentNumber) {
+        return {
+          documentNumber: current.documentNumber,
+          sequence: null as number | null,
+          created: false,
+        };
       }
-      // Postgres unique_violation
-      if (
-        typeof error === "object" &&
-        error &&
-        "code" in error &&
-        (error as { code?: string }).code === "23505"
-      ) {
-        continue;
+
+      const invoiceId = current?.id ?? randomUUID();
+      const allocated = await reserveDocumentNumber(tx, {
+        shop,
+        documentType: "invoice",
+        entry: series,
+        documentId: invoiceId,
+        orderGid,
+        lifecycleStatus: "issued",
+      });
+
+      if (current?.id) {
+        await tx.$executeRaw`
+          UPDATE "OrderInvoiceStatus"
+          SET
+            sequence = ${allocated.sequence},
+            "documentNumber" = ${allocated.documentNumber},
+            "updatedAt" = CURRENT_TIMESTAMP
+          WHERE shop = ${shop}
+            AND id = ${current.id}
+            AND "documentNumber" IS NULL
+        `;
+      } else {
+        await tx.$executeRaw`
+          INSERT INTO "OrderInvoiceStatus" (
+            id, shop, "orderGid", "invoicedAt", sequence, "documentNumber",
+            "createdAt", "updatedAt"
+          )
+          VALUES (
+            ${invoiceId},
+            ${shop},
+            ${orderGid},
+            CURRENT_TIMESTAMP,
+            ${allocated.sequence},
+            ${allocated.documentNumber},
+            CURRENT_TIMESTAMP,
+            CURRENT_TIMESTAMP
+          )
+        `;
       }
-      throw error;
-    }
+
+      return {
+        documentNumber: allocated.documentNumber,
+        sequence: allocated.sequence,
+        created: true,
+      };
+    }),
+  );
+
+  if (issued.created && issued.sequence != null) {
+    await raiseNumberSeriesNextSequence(shop, "invoice", issued.sequence + 1);
+    await persistInvoiceNumberHighWater(shop, issued.sequence);
   }
-
-  return null;
-}
-
-/** Mark a Shopify order as invoiced and assign an INV- document number. */
-export async function markOrderInvoiced(shop: string, orderGid: string) {
-  const series = await loadNumberSeriesEntryForShop(shop, "invoice");
-
-  const existing = await prisma.$queryRaw<
-    Array<{ documentNumber: string | null }>
-  >`
-    SELECT "documentNumber"
-    FROM "OrderInvoiceStatus"
-    WHERE shop = ${shop}
-      AND "orderGid" = ${orderGid}
-    LIMIT 1
-  `;
-
-  if (existing[0]?.documentNumber) {
-    await prisma.$executeRaw`
-      UPDATE "OrderInvoiceStatus"
-      SET "invoicedAt" = CURRENT_TIMESTAMP, "updatedAt" = CURRENT_TIMESTAMP
-      WHERE shop = ${shop} AND "orderGid" = ${orderGid}
-    `;
-    void unmarkOrdersDraft(shop, [orderGid]).catch(() => {});
-    return existing[0].documentNumber;
-  }
-
-  if (existing[0]) {
-    const assigned =
-      (await assignInvoiceNumberToOrder(shop, orderGid, series)) ?? "";
-    void unmarkOrdersDraft(shop, [orderGid]).catch(() => {});
-    return assigned;
-  }
-
-  const { sequence, documentNumber: allocatedNumber } =
-    await allocateNextInvoiceNumber(shop, series);
-  await prisma.$executeRaw`
-    INSERT INTO "OrderInvoiceStatus" (
-      id, shop, "orderGid", "invoicedAt", sequence, "documentNumber", "createdAt", "updatedAt"
-    )
-    VALUES (
-      ${randomUUID()},
-      ${shop},
-      ${orderGid},
-      CURRENT_TIMESTAMP,
-      ${sequence},
-      ${allocatedNumber},
-      CURRENT_TIMESTAMP,
-      CURRENT_TIMESTAMP
-    )
-    ON CONFLICT ("shop", "documentNumber") DO NOTHING
-  `;
-
-  // If conflict row already existed without a number, assign now.
-  const documentNumber =
-    (await assignInvoiceNumberToOrder(shop, orderGid, series)) ||
-    allocatedNumber;
-
-  await raiseNumberSeriesNextSequence(shop, "invoice", sequence + 1);
-  await persistInvoiceNumberHighWater(shop, sequence);
-
-  // Issued invoice replaces any draft for this order.
   void unmarkOrdersDraft(shop, [orderGid]).catch(() => {});
-
-  return documentNumber;
+  return issued.documentNumber;
 }
 
 function isUniqueViolation(error: unknown) {
@@ -630,12 +602,15 @@ export async function markOrderInvoicedWithSnapshot(
   const payload = JSON.stringify(snapshot);
   const allowReplacement = options?.allowReplacement === true;
 
-  for (let attempt = 0; attempt < 8; attempt += 1) {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
     try {
-      const issued = await prisma.$transaction(async (tx) => {
-        await tx.$executeRaw`
-          SELECT pg_advisory_xact_lock(hashtext(${`billoxi-invoice:${shop}`}))
+      const issued = await withBoundedDatabaseRetry(() => prisma.$transaction(async (tx) => {
+        const lockRows = await tx.$queryRaw<Array<{ locked: boolean }>>`
+          SELECT pg_try_advisory_xact_lock(hashtext(${`billoxi-invoice:${shop}:${orderGid}`})) AS locked
         `;
+        if (!lockRows[0]?.locked) {
+          throw new RetryableDatabaseError("advisory lock busy");
+        }
 
         const existing = await tx.$queryRaw<
           Array<{
@@ -682,17 +657,37 @@ export async function markOrderInvoicedWithSnapshot(
               !row.voidedAt && (row.lifecycleStatus || "issued") === "issued",
           );
           if (activeBilling) {
-            const creditRows = await tx.$queryRaw<Array<{ id: string }>>`
-              SELECT id
+            const creditRows = await tx.$queryRaw<
+              Array<{ creditAmount: string | null }>
+            >`
+              SELECT "creditAmount"
               FROM "OrderCreditNoteStatus"
               WHERE shop = ${shop}
-                AND "orderGid" = ${orderGid}
+                AND "invoiceId" = ${activeBilling.id}
                 AND "voidedAt" IS NULL
+            `;
+            const credited = creditRows.reduce((sum, row) => {
+              const amount = Number(row.creditAmount);
+              return Number.isFinite(amount) ? sum + amount : sum;
+            }, 0);
+            const snapshotTotalRows = await tx.$queryRaw<
+              Array<{ total: string | null }>
+            >`
+              SELECT "financialSnapshot" ->> 'total' AS total
+              FROM "OrderInvoiceStatus"
+              WHERE shop = ${shop}
+                AND id = ${activeBilling.id}
               LIMIT 1
             `;
-            if (!creditRows[0]) {
+            const invoiceTotal = Number(snapshotTotalRows[0]?.total);
+            const fullyCredited =
+              (activeBilling.lifecycleStatus || "issued") === "credited" ||
+              (Number.isFinite(invoiceTotal) &&
+                invoiceTotal > 0 &&
+                credited + 0.009 >= invoiceTotal);
+            if (!fullyCredited) {
               throw new Error(
-                "This sales order already has an active invoice. Void or credit the invoice before converting again.",
+                "This sales order already has an active invoice. Void or fully credit the invoice before converting again.",
               );
             }
             await tx.$executeRaw`
@@ -751,7 +746,7 @@ export async function markOrderInvoicedWithSnapshot(
           sequence: allocated.sequence,
           created: true,
         };
-      });
+      }));
 
       if (issued.created && issued.sequence != null) {
         await raiseNumberSeriesNextSequence(shop, "invoice", issued.sequence + 1);
@@ -760,7 +755,12 @@ export async function markOrderInvoicedWithSnapshot(
       void unmarkOrdersDraft(shop, [orderGid]).catch(() => {});
       return issued.documentNumber;
     } catch (error) {
-      if (isUniqueViolation(error) && attempt < 7) continue;
+      if (
+        (isUniqueViolation(error) || isRetryableDatabaseError(error)) &&
+        attempt < 11
+      ) {
+        continue;
+      }
       throw error;
     }
   }
@@ -803,6 +803,17 @@ export async function voidOrdersInvoice(shop: string, orderGids: string[]) {
   const gids = orderGids.map((gid) => gid.trim()).filter(Boolean);
   if (gids.length === 0) return 0;
 
+  const meta = await getInvoicedMetaByOrderGids(shop, gids);
+  const invoiceIds = [...meta.values()]
+    .filter(
+      (row) =>
+        row.id &&
+        !row.voidedAt &&
+        (row.lifecycleStatus || "issued") === "issued",
+    )
+    .map((row) => row.id!);
+  if (invoiceIds.length === 0) return 0;
+
   await prisma.$executeRaw`
     UPDATE "OrderInvoiceStatus"
     SET
@@ -810,11 +821,11 @@ export async function voidOrdersInvoice(shop: string, orderGids: string[]) {
       "lifecycleStatus" = 'voided',
       "updatedAt" = CURRENT_TIMESTAMP
     WHERE shop = ${shop}
-      AND "orderGid" IN (${Prisma.join(gids)})
+      AND id IN (${Prisma.join(invoiceIds)})
       AND "voidedAt" IS NULL
       AND COALESCE("lifecycleStatus", 'issued') = 'issued'
   `;
-  return gids.length;
+  return invoiceIds.length;
 }
 
 export { canIssueReplacementInvoice, loadInvoicesForOrder, markInvoiceCredited, pickInvoiceForLegacyLink };
@@ -844,23 +855,18 @@ export async function updateInvoiceDocumentDetails(
     return { ok: false, error: "Invalid invoice date" };
   }
 
-  const existing = await prisma.$queryRaw<Array<{ orderGid: string }>>`
-    SELECT "orderGid"
-    FROM "OrderInvoiceStatus"
-    WHERE shop = ${shop}
-      AND "orderGid" = ${orderGid}
-    LIMIT 1
-  `;
-  if (!existing[0]) {
+  const invoices = await loadInvoicesForOrder(shop, orderGid);
+  const current = pickCurrentInvoice(invoices);
+  if (!current) {
     return { ok: false, error: "Invoice not found" };
   }
 
-  const conflict = await prisma.$queryRaw<Array<{ orderGid: string }>>`
-    SELECT "orderGid"
+  const conflict = await prisma.$queryRaw<Array<{ id: string }>>`
+    SELECT id
     FROM "OrderInvoiceStatus"
     WHERE shop = ${shop}
       AND "documentNumber" = ${documentNumber}
-      AND "orderGid" <> ${orderGid}
+      AND id <> ${current.id}
     LIMIT 1
   `;
   if (conflict[0]) {
@@ -885,7 +891,7 @@ export async function updateInvoiceDocumentDetails(
         SET sequence = NULL, "updatedAt" = CURRENT_TIMESTAMP
         WHERE shop = ${shop}
           AND sequence = ${sequence}
-          AND "orderGid" <> ${orderGid}
+          AND id <> ${current.id}
       `;
     }
 
@@ -899,22 +905,22 @@ export async function updateInvoiceDocumentDetails(
         terms = ${terms || null},
         "updatedAt" = CURRENT_TIMESTAMP
       WHERE shop = ${shop}
-        AND "orderGid" = ${orderGid}
+        AND id = ${current.id}
     `;
 
     // Keep auto-generate continuing after this number (INV-000100 → next INV-000101).
     if (parsed) {
       const allSeries = await loadNumberSeriesForShop(shop);
-      const current = allSeries.invoice;
+      const currentSeries = allSeries.invoice;
       const widened = widenStartingNumberPad(
-        current.startingNumber,
+        currentSeries.startingNumber,
         parsed.digitWidth,
       );
-      if (widened !== current.startingNumber) {
+      if (widened !== currentSeries.startingNumber) {
         await saveNumberSeriesForShop(shop, {
           ...allSeries,
           invoice: {
-            ...current,
+            ...currentSeries,
             startingNumber: widened,
           },
         });

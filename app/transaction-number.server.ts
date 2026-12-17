@@ -17,6 +17,7 @@ import {
   seriesKeyFromEntry,
   type DocumentNumberLifecycleStatus,
 } from "./transaction-number";
+import { RetryableDatabaseError } from "./db-retry.server";
 
 type Tx = Prisma.TransactionClient;
 type QueryClient = Pick<Prisma.TransactionClient, "$queryRaw" | "$executeRaw" | "$queryRawUnsafe">;
@@ -289,9 +290,12 @@ export async function reserveDocumentNumber(
   },
 ): Promise<{ sequence: number; documentNumber: string; seriesKey: string }> {
   const seriesKey = seriesKeyFromEntry(args.entry);
-  await tx.$executeRaw`
-    SELECT pg_advisory_xact_lock(hashtext(${documentNumberLockKey(args.shop, args.documentType, seriesKey)}))
+  const lockRows = await tx.$queryRaw<Array<{ locked: boolean }>>`
+    SELECT pg_try_advisory_xact_lock(hashtext(${documentNumberLockKey(args.shop, args.documentType, seriesKey)})) AS locked
   `;
+  if (!lockRows[0]?.locked) {
+    throw new RetryableDatabaseError("advisory lock busy");
+  }
 
   const floor = await recoverDocumentNumberFloor(
     args.shop,
