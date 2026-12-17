@@ -11,8 +11,10 @@ import {
   saveNumberSeriesForShop,
 } from "./shop-settings.server";
 import { getLastReturnAllocatedSequence } from "./order-return-status.server";
-import { withFinancialWrite } from "./financial-maintenance.server";
-import { reserveDocumentNumber } from "./transaction-number.server";
+import {
+  persistRecoveredDocumentFloor,
+  reserveDocumentNumber,
+} from "./transaction-number.server";
 import type { AdminGraphql } from "./sales-order-number.server";
 import { invalidateSalesOrdersCache } from "./sales-orders.server";
 
@@ -288,22 +290,6 @@ export async function syncReturnOrderNumbersForShop(
   skipped: number;
   lastNumber: string | null;
   lastAllocatedSequence: number | null;
-  returnOrderSync: Awaited<ReturnType<typeof getReturnOrderNumbersSyncStatus>>;
-  numberSeries: Awaited<ReturnType<typeof loadNumberSeriesForShop>>;
-}> {
-  return withFinancialWrite(shop, "return-number-sync", () =>
-    syncReturnOrderNumbersForShopUnlocked(shop, admin),
-  );
-}
-
-async function syncReturnOrderNumbersForShopUnlocked(
-  shop: string,
-  admin: AdminGraphql,
-): Promise<{
-  assigned: number;
-  skipped: number;
-  lastNumber: string | null;
-  lastAllocatedSequence: number | null;
   returnOrderSync: ReturnOrderSyncStatus;
   numberSeries: Awaited<ReturnType<typeof loadNumberSeriesForShop>>;
 }> {
@@ -456,6 +442,11 @@ export async function resetReturnOrderNumbersSync(shop: string): Promise<{
   numberSeries: Awaited<ReturnType<typeof loadNumberSeriesForShop>>;
 }> {
   const numberSeries = await loadNumberSeriesForShop(shop);
+  await persistRecoveredDocumentFloor(
+    shop,
+    "return",
+    returnSeriesEntry(numberSeries.return),
+  );
   const reverted = await clearAllReturnDocumentNumbers(shop);
 
   const clearedReturn = { ...numberSeries.return };
@@ -467,11 +458,12 @@ export async function resetReturnOrderNumbersSync(shop: string): Promise<{
 
   await clearReturnOrderNumbersSynced(shop);
   invalidateSalesOrdersCache(shop);
+  const lastAllocatedSequence = await getLastReturnAllocatedSequence(shop);
 
   return {
     ok: true,
     reverted,
-    lastAllocatedSequence: null,
+    lastAllocatedSequence,
     returnOrderSync: await getReturnOrderNumbersSyncStatus(shop),
     numberSeries: savedSeries,
   };

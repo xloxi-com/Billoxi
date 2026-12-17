@@ -12,7 +12,6 @@ import {
   recordExistingDocumentNumber,
   reserveDocumentNumber,
 } from "./transaction-number.server";
-import { withFinancialWrite } from "./financial-maintenance.server";
 
 async function hasReturnNumbersSyncedFlag(shop: string): Promise<boolean> {
   try {
@@ -345,8 +344,7 @@ export async function ensureReturnDocumentNumbers(
     }
   }
   if (missing.length > 0) {
-    await withFinancialWrite(shop, "return-number-ensure", async () => {
-      for (const orderGid of missing) {
+    for (const orderGid of missing) {
         const assigned = await prisma.$transaction(async (tx) => {
           const current = await tx.$queryRaw<
             Array<{ id: string; documentNumber: string | null }>
@@ -381,8 +379,7 @@ export async function ensureReturnDocumentNumbers(
           return reserved.documentNumber;
         });
         if (assigned) numbers.set(orderGid, assigned);
-      }
-    });
+    }
   }
 
   return numbers;
@@ -390,12 +387,6 @@ export async function ensureReturnDocumentNumbers(
 
 /** Mark a Shopify order as return; assign RET- only after merchant Sync. */
 export async function markOrderReturn(shop: string, orderGid: string) {
-  return withFinancialWrite(shop, "return-create", () =>
-    markOrderReturnUnlocked(shop, orderGid),
-  );
-}
-
-async function markOrderReturnUnlocked(shop: string, orderGid: string) {
   const existing = await prisma.$queryRaw<
     Array<{ documentNumber: string | null }>
   >`
@@ -559,15 +550,6 @@ async function markOrderReturnUnlocked(shop: string, orderGid: string) {
 
 /** Remove return marks for the given orders. */
 export async function unmarkOrdersReturn(
-  shop: string,
-  orderGids: string[],
-): Promise<number> {
-  return withFinancialWrite(shop, "return-delete", () =>
-    unmarkOrdersReturnUnlocked(shop, orderGids),
-  );
-}
-
-async function unmarkOrdersReturnUnlocked(
   shop: string,
   orderGids: string[],
 ): Promise<number> {

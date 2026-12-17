@@ -1,10 +1,11 @@
 import type { ActionFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
 import { assertValidShopifyWebhookHmac } from "../webhook-hmac.server";
-import { ensureReturnFromShopifyEvent } from "../shopify-returns.server";
+import {
+  ensureReturnFromShopifyEvent,
+  orderGidFromReturnWebhookPayload,
+} from "../shopify-returns.server";
 import { invalidateCurrentOrderViews } from "../webhook-order-invalidation.server";
-import { holdFinancialWebhookIfPaused } from "../financial-webhook-inbox.server";
-import { orderGidFromReturnWebhookPayload } from "../shopify-returns.server";
 
 /**
  * When a return is approved (OPEN) in Shopify, create the Billoxi Return document.
@@ -16,16 +17,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   console.log(`Received ${topic} webhook for ${shop}`);
 
   const orderGid = orderGidFromReturnWebhookPayload(payload);
-  if (
-    await holdFinancialWebhookIfPaused({
-      request,
-      shop,
-      topic: topic || "returns/approve",
-      orderGid,
-    })
-  ) {
-    return new Response();
-  }
+  if (orderGid) invalidateCurrentOrderViews(shop, orderGid);
 
   try {
     const result = await ensureReturnFromShopifyEvent(shop, admin, payload);

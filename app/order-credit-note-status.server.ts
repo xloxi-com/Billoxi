@@ -21,7 +21,6 @@ import {
   recordExistingDocumentNumber,
   reserveDocumentNumber,
 } from "./transaction-number.server";
-import { withFinancialWrite } from "./financial-maintenance.server";
 
 type OrderGidRow = { orderGid: string };
 
@@ -396,8 +395,7 @@ export async function ensureCreditNoteDocumentNumbers(
   }
 
   if (missing.length > 0) {
-    await withFinancialWrite(shop, "credit-note-number-ensure", async () => {
-      for (const orderGid of missing) {
+    for (const orderGid of missing) {
         const creditNoteId = meta.get(orderGid)?.id;
         if (!creditNoteId) continue;
         const assigned = await prisma.$transaction(async (tx) => {
@@ -433,8 +431,7 @@ export async function ensureCreditNoteDocumentNumbers(
           return reserved.documentNumber;
         });
         if (assigned) numbers.set(orderGid, assigned);
-      }
-    });
+    }
   }
 
   return numbers;
@@ -518,16 +515,6 @@ export async function getCreditNoteMetaByInvoiceId(
 
 /** Create a credit note against a specific invoice identity. */
 export async function markOrderCreditNote(
-  shop: string,
-  orderGid: string,
-  input: MarkCreditNoteInput = {},
-) {
-  return withFinancialWrite(shop, "credit-note-create", () =>
-    markOrderCreditNoteUnlocked(shop, orderGid, input),
-  );
-}
-
-async function markOrderCreditNoteUnlocked(
   shop: string,
   orderGid: string,
   input: MarkCreditNoteInput = {},
@@ -666,16 +653,6 @@ export async function updateCreditNoteDocumentDetails(
   orderGid: string,
   input: UpdateCreditNoteDetailsInput,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  return withFinancialWrite(shop, "credit-note-update", () =>
-    updateCreditNoteDocumentDetailsUnlocked(shop, orderGid, input),
-  );
-}
-
-async function updateCreditNoteDocumentDetailsUnlocked(
-  shop: string,
-  orderGid: string,
-  input: UpdateCreditNoteDetailsInput,
-): Promise<{ ok: true } | { ok: false; error: string }> {
   const documentNumber = input.documentNumber.trim();
   const convertedAt = input.convertedAt;
   const reason = input.reason.trim();
@@ -762,12 +739,6 @@ async function updateCreditNoteDocumentDetailsUnlocked(
 
 /** Soft-void credit notes for the current invoice of each order. */
 export async function voidOrdersCreditNote(shop: string, orderGids: string[]) {
-  return withFinancialWrite(shop, "credit-note-void", () =>
-    voidOrdersCreditNoteUnlocked(shop, orderGids),
-  );
-}
-
-async function voidOrdersCreditNoteUnlocked(shop: string, orderGids: string[]) {
   const gids = orderGids.map((gid) => gid.trim()).filter(Boolean);
   if (gids.length === 0) return 0;
 
@@ -789,15 +760,6 @@ async function voidOrdersCreditNoteUnlocked(shop: string, orderGids: string[]) {
 
 /** Remove credit notes for the current invoice of each order. */
 export async function unmarkOrdersCreditNote(
-  shop: string,
-  orderGids: string[],
-) {
-  return withFinancialWrite(shop, "credit-note-delete", () =>
-    unmarkOrdersCreditNoteUnlocked(shop, orderGids),
-  );
-}
-
-async function unmarkOrdersCreditNoteUnlocked(
   shop: string,
   orderGids: string[],
 ) {

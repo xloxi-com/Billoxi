@@ -18,10 +18,11 @@ import {
   isSalesOrderNumberSyncInFlight,
   resetSalesOrderNumberCounter,
   runExclusiveSalesOrderNumberSync,
+  syncNumberCounter,
   type AdminGraphql,
 } from "./sales-order-number.server";
+import { persistRecoveredDocumentFloor } from "./transaction-number.server";
 import { invalidateSalesOrdersCache } from "./sales-orders.server";
-import { withFinancialWrite } from "./financial-maintenance.server";
 
 /** Tracks shops that completed a sync this process — cleared when DB says unsynced. */
 const syncedShops = new Set<string>();
@@ -212,23 +213,6 @@ export async function syncSalesOrderNumbersForShop(
   salesOrderSync: SalesOrderSyncStatus;
   numberSeries: Awaited<ReturnType<typeof loadNumberSeriesForShop>>;
 }> {
-  return withFinancialWrite(shop, "sales-order-number-sync", () =>
-    syncSalesOrderNumbersForShopUnlocked(shop, admin),
-  );
-}
-
-async function syncSalesOrderNumbersForShopUnlocked(
-  shop: string,
-  admin: AdminGraphql,
-): Promise<{
-  assigned: number;
-  skipped: number;
-  lastNumber: string | null;
-  lastAllocatedSequence: number | null;
-  canReset: boolean;
-  salesOrderSync: SalesOrderSyncStatus;
-  numberSeries: Awaited<ReturnType<typeof loadNumberSeriesForShop>>;
-}> {
   const exclusive = await runExclusiveSalesOrderNumberSync(shop, async () => {
     const [selectedTemplateId, numberSeries, orderGids] = await Promise.all([
       loadSelectedTemplateForShop(shop, "sales-order"),
@@ -335,7 +319,12 @@ export async function resetSalesOrderNumbersSync(shop: string): Promise<
   const numbering = numberingFromSeries(numberSeries["sales-order"]);
 
   if (assigned.orderGids.length === 0) {
-    await resetSalesOrderNumberCounter(shop, templateId, numbering);
+    await persistRecoveredDocumentFloor(
+      shop,
+      "sales-order",
+      numberSeries["sales-order"],
+    );
+    await syncNumberCounter(shop, templateId, numbering);
     const clearedSo = { ...numberSeries["sales-order"] };
     delete (clearedSo as { nextSequence?: number }).nextSequence;
     const savedSeries = await saveNumberSeriesForShop(shop, {
@@ -344,10 +333,11 @@ export async function resetSalesOrderNumbersSync(shop: string): Promise<
     });
     await clearSalesOrderNumbersSynced(shop);
     invalidateSalesOrdersCache(shop);
+    const lastAllocatedSequence = await getLastAllocatedSequence(shop);
     return {
       ok: true,
       reverted: 0,
-      lastAllocatedSequence: null,
+      lastAllocatedSequence,
       salesOrderSync: await getSalesOrderNumbersSyncStatus(shop),
       numberSeries: savedSeries,
     };
@@ -379,16 +369,22 @@ export async function resetSalesOrderNumbersSync(shop: string): Promise<
     };
   }
 
-  // Delete every SO number for this shop (all templates).
+  await persistRecoveredDocumentFloor(
+    shop,
+    "sales-order",
+    numberSeries["sales-order"],
+  );
+
+  // Delete every SO number for this shop (all templates). Issued numbers stay
+  // reserved in the high-water history and are never reused.
   const result = await prisma.salesOrderDocumentNumber.deleteMany({
     where: { shop },
   });
 
-  // Reset counters for every template that had numbers + active template.
   const templateIds = new Set(assigned.templateIds);
   templateIds.add(templateId);
   for (const id of templateIds) {
-    await resetSalesOrderNumberCounter(shop, id, numbering);
+    await syncNumberCounter(shop, id, numbering);
   }
 
   const clearedSo = { ...numberSeries["sales-order"] };
@@ -400,11 +396,12 @@ export async function resetSalesOrderNumbersSync(shop: string): Promise<
 
   await clearSalesOrderNumbersSynced(shop);
   invalidateSalesOrdersCache(shop);
+  const lastAllocatedSequence = await getLastAllocatedSequence(shop);
 
   return {
     ok: true,
     reverted: result.count,
-    lastAllocatedSequence: null,
+    lastAllocatedSequence,
     salesOrderSync: await getSalesOrderNumbersSyncStatus(shop),
     numberSeries: savedSeries,
   };

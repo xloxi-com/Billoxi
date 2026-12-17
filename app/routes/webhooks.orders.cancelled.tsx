@@ -6,8 +6,6 @@ import {
   orderGidFromWebhookPayload,
 } from "../auto-credit-note.server";
 import { invalidateCurrentOrderViews } from "../webhook-order-invalidation.server";
-import { holdFinancialWebhookIfPaused } from "../financial-webhook-inbox.server";
-
 /**
  * When an order is cancelled and Advanced Credit Notes → Auto on cancel is on,
  * create a credit note (requires an existing invoice).
@@ -24,17 +22,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return new Response();
   }
   invalidateCurrentOrderViews(shop, orderGid);
-
-  if (
-    await holdFinancialWebhookIfPaused({
-      request,
-      shop,
-      topic: topic || "orders/cancelled",
-      orderGid,
-    })
-  ) {
-    return new Response();
-  }
 
   try {
     const result = await maybeAutoCreateCreditNote(

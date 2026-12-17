@@ -5,16 +5,8 @@ const isolated =
   process.env.BILLOXI_ISOLATED_PG === "1" &&
   /127\.0\.0\.1|localhost/.test(process.env.DATABASE_URL || "");
 
-async function ensureFinancialWritesOpen() {
-  const { setFinancialMaintenanceMode } = await import(
-    "../app/financial-maintenance.server.ts"
-  );
-  await setFinancialMaintenanceMode("normal");
-}
-
 describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
   it("protects deleted, voided, concurrent and tenant numbering", async () => {
-    await ensureFinancialWritesOpen();
     const prisma = (await import("../app/db.server.ts")).default;
     const {
       markOrderInvoicedWithSnapshot,
@@ -212,7 +204,6 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
   });
 
   it("keeps credit notes, replacement invoices, and 100-request issuance stable", async () => {
-    await ensureFinancialWritesOpen();
     const prisma = (await import("../app/db.server.ts")).default;
     const {
       markOrderInvoicedWithSnapshot,
@@ -465,7 +456,6 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
   });
 
   it("keeps the mandatory invoice fixture continuous through replacement and restore", async () => {
-    await ensureFinancialWritesOpen();
     const prisma = (await import("../app/db.server.ts")).default;
     const {
       markOrderInvoicedWithSnapshot,
@@ -642,7 +632,154 @@ describe("isolated postgres invoice numbering", { skip: !isolated }, () => {
       `;
       assert.equal(returnReservation[0]?.documentType, "return");
     }
+  });
 
-    await prisma.$disconnect();
+  it("keeps every document series continuous after reset, prefix change, and tenant isolation", async () => {
+    const prisma = (await import("../app/db.server.ts")).default;
+    const { allocateSalesOrderDocumentNumber } = await import(
+      "../app/sales-order-number.server.ts"
+    );
+    const { markOrderDraft } = await import(
+      "../app/order-invoice-draft-status.server.ts"
+    );
+    const { resetDraftOrderNumbersSync } = await import(
+      "../app/draft-order-number-sync.server.ts"
+    );
+    const { markOrderPackingSlip } = await import(
+      "../app/order-packing-slip-status.server.ts"
+    );
+    const { markOrderReturn } = await import(
+      "../app/order-return-status.server.ts"
+    );
+    const { markOrderInvoicedWithSnapshot } = await import(
+      "../app/order-invoice-status.server.ts"
+    );
+    const { markOrderCreditNote } = await import(
+      "../app/order-credit-note-status.server.ts"
+    );
+    const { peekNextDocumentNumber } = await import(
+      "../app/transaction-number.server.ts"
+    );
+    const { loadNumberSeriesForShop, saveNumberSeriesForShop } = await import(
+      "../app/shop-settings.server.ts"
+    );
+
+    const shop = "lifecycle-series.myshopify.com";
+    const otherShop = "lifecycle-series-b.myshopify.com";
+    for (const target of [shop, otherShop]) {
+      await prisma.$executeRaw`DELETE FROM "OrderCreditNoteStatus" WHERE shop = ${target}`;
+      await prisma.$executeRaw`DELETE FROM "OrderInvoiceStatus" WHERE shop = ${target}`;
+      await prisma.$executeRaw`DELETE FROM "OrderInvoiceDraftStatus" WHERE shop = ${target}`;
+      await prisma.$executeRaw`DELETE FROM "OrderPackingSlipStatus" WHERE shop = ${target}`;
+      await prisma.$executeRaw`DELETE FROM "OrderReturnStatus" WHERE shop = ${target}`;
+      await prisma.$executeRaw`DELETE FROM "SalesOrderDocumentNumber" WHERE shop = ${target}`;
+      await prisma.$executeRaw`DELETE FROM "SalesOrderNumberCounter" WHERE shop = ${target}`;
+      await prisma.$executeRaw`DELETE FROM "DocumentNumberReservation" WHERE shop = ${target}`;
+      await prisma.$executeRaw`DELETE FROM "DocumentNumberHighWater" WHERE shop = ${target}`;
+      await prisma.$executeRaw`DELETE FROM "InvoiceNumberHighWater" WHERE shop = ${target}`;
+      await prisma.$executeRaw`DELETE FROM "ShopSettings" WHERE shop = ${target}`;
+    }
+
+    const numbering = {
+      prefix: "SO-",
+      startingNumber: "0001",
+      suffix: "",
+    };
+    const firstSo = await allocateSalesOrderDocumentNumber(
+      shop,
+      "default",
+      "gid://shopify/Order/so-1",
+      numbering,
+    );
+    const secondSo = await allocateSalesOrderDocumentNumber(
+      shop,
+      "default",
+      "gid://shopify/Order/so-2",
+      numbering,
+    );
+    const otherSo = await allocateSalesOrderDocumentNumber(
+      otherShop,
+      "default",
+      "gid://shopify/Order/so-1",
+      numbering,
+    );
+    assert.equal(firstSo, "SO-0001");
+    assert.equal(secondSo, "SO-0002");
+    assert.equal(otherSo, "SO-0001");
+
+    const draft = await markOrderDraft(shop, "gid://shopify/Order/draft-reset");
+    assert.equal(draft, "DFT-0001");
+    await resetDraftOrderNumbersSync(shop);
+    const draftAfterReset = await markOrderDraft(
+      shop,
+      "gid://shopify/Order/draft-reset",
+    );
+    assert.equal(draftAfterReset, "DFT-0002");
+
+    const packing = await markOrderPackingSlip(shop, "gid://shopify/Order/pack-reset");
+    await saveNumberSeriesForShop(shop, await loadNumberSeriesForShop(shop));
+    await prisma.$executeRaw`
+      UPDATE "ShopSettings"
+      SET "returnOrderNumbersSyncedAt" = CURRENT_TIMESTAMP
+      WHERE shop = ${shop}
+    `;
+    const returned = await markOrderReturn(shop, "gid://shopify/Order/ret-reset");
+    assert.equal(Boolean(packing), true);
+    assert.equal(Boolean(returned), true);
+
+    const snapshot = {
+      version: 1,
+      shop,
+      orderGid: "gid://shopify/Order/inv-prefix",
+      total: "10.00",
+      currencyCode: "EUR",
+      lineItems: [],
+    };
+    const invoice = await markOrderInvoicedWithSnapshot(
+      shop,
+      snapshot.orderGid,
+      snapshot,
+    );
+    const credit = await markOrderCreditNote(shop, snapshot.orderGid, {
+      reason: "Series credit",
+    });
+    assert.equal(Boolean(invoice), true);
+    assert.equal(Boolean(credit), true);
+
+    const series = await loadNumberSeriesForShop(shop);
+    await saveNumberSeriesForShop(shop, {
+      ...series,
+      invoice: {
+        ...series.invoice,
+        prefix: "BILL-",
+        startingNumber: "000001",
+        suffix: "",
+      },
+    });
+    const nextInvoice = await peekNextDocumentNumber(shop, "invoice", {
+      prefix: "BILL-",
+      startingNumber: "000001",
+      suffix: "",
+    });
+    assert.equal(nextInvoice.documentNumber.startsWith("BILL-"), true);
+    const originalInvoice = (
+      await prisma.$queryRaw<Array<{ documentNumber: string }>>`
+        SELECT "documentNumber"
+        FROM "OrderInvoiceStatus"
+        WHERE shop = ${shop} AND "orderGid" = ${snapshot.orderGid}
+      `
+    )[0];
+    assert.equal(originalInvoice?.documentNumber, invoice);
+
+    const types = await prisma.$queryRaw<Array<{ documentType: string }>>`
+      SELECT DISTINCT "documentType"
+      FROM "DocumentNumberReservation"
+      WHERE shop = ${shop}
+      ORDER BY "documentType"
+    `;
+    assert.deepEqual(
+      types.map((row) => row.documentType),
+      ["credit-note", "draft", "invoice", "packing-slip", "return", "sales-order"],
+    );
   });
 });

@@ -21,7 +21,6 @@ import {
   resolveInvoiceLinkTarget,
 } from "./invoice-lifecycle.server";
 import { invalidateSalesOrdersCache } from "./sales-orders.server";
-import { withFinancialWrite } from "./financial-maintenance.server";
 import {
   adaptDocumentForCreditNote,
   type SalesOrderDocumentData,
@@ -75,9 +74,7 @@ export async function issueInvoiceFromCurrentSalesOrder(args: {
   const existingFlight = issuanceInFlight.get(key);
   if (existingFlight) return existingFlight;
 
-  const flight = withFinancialWrite(args.shop, "invoice-issuance", () =>
-    issueInvoiceFromCurrentSalesOrderOnce(args),
-  ).finally(() => {
+  const flight = issueInvoiceFromCurrentSalesOrderOnce(args).finally(() => {
     issuanceInFlight.delete(key);
   });
   issuanceInFlight.set(key, flight);

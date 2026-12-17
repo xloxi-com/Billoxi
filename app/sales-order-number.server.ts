@@ -17,7 +17,6 @@ import {
 } from "./shop-settings.server";
 import { withBoundedDatabaseRetry } from "./db-retry.server";
 import { reserveDocumentNumber } from "./transaction-number.server";
-import { withFinancialWrite } from "./financial-maintenance.server";
 
 type NumberingSettings = {
   prefix: string;
@@ -444,22 +443,6 @@ export async function resetSalesOrderNumberCounter(
  * previous Active template for the same order.
  */
 export async function allocateSalesOrderDocumentNumber(
-  shop: string,
-  templateId: string,
-  orderGid: string,
-  numbering: NumberingSettings,
-): Promise<string> {
-  return withFinancialWrite(shop, "sales-order-number", () =>
-    allocateSalesOrderDocumentNumberUnlocked(
-      shop,
-      templateId,
-      orderGid,
-      numbering,
-    ),
-  );
-}
-
-async function allocateSalesOrderDocumentNumberUnlocked(
   shop: string,
   templateId: string,
   orderGid: string,
@@ -951,6 +934,12 @@ export async function revertLastSalesOrderNumberBackfill(
       blockedCount,
     };
   }
+
+  const series = await loadNumberSeriesEntryForShop(shop, "sales-order");
+  const { persistRecoveredDocumentFloor } = await import(
+    "./transaction-number.server"
+  );
+  await persistRecoveredDocumentFloor(shop, "sales-order", series);
 
   const { templateId, orderGids } = snapshot;
   const result = await prisma.salesOrderDocumentNumber.deleteMany({

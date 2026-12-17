@@ -14,7 +14,7 @@ import {
   getLastDraftAllocatedSequence,
   markOrderDraft,
 } from "./order-invoice-draft-status.server";
-import { withFinancialWrite } from "./financial-maintenance.server";
+import { persistRecoveredDocumentFloor } from "./transaction-number.server";
 import type { AdminGraphql } from "./sales-order-number.server";
 
 const syncInFlight = new Map<string, Promise<void>>();
@@ -267,22 +267,6 @@ export async function syncDraftOrderNumbersForShop(
   skipped: number;
   lastNumber: string | null;
   lastAllocatedSequence: number | null;
-  draftOrderSync: Awaited<ReturnType<typeof getDraftOrderNumbersSyncStatus>>;
-  numberSeries: Awaited<ReturnType<typeof loadNumberSeriesForShop>>;
-}> {
-  return withFinancialWrite(shop, "draft-number-sync", () =>
-    syncDraftOrderNumbersForShopUnlocked(shop, admin),
-  );
-}
-
-async function syncDraftOrderNumbersForShopUnlocked(
-  shop: string,
-  admin: AdminGraphql,
-): Promise<{
-  assigned: number;
-  skipped: number;
-  lastNumber: string | null;
-  lastAllocatedSequence: number | null;
   draftOrderSync: DraftOrderSyncStatus;
   numberSeries: Awaited<ReturnType<typeof loadNumberSeriesForShop>>;
 }> {
@@ -384,6 +368,11 @@ export async function resetDraftOrderNumbersSync(shop: string): Promise<{
   numberSeries: Awaited<ReturnType<typeof loadNumberSeriesForShop>>;
 }> {
   const numberSeries = await loadNumberSeriesForShop(shop);
+  await persistRecoveredDocumentFloor(
+    shop,
+    "draft",
+    draftSeriesEntry(numberSeries.draft),
+  );
   const reverted = await clearAllDraftDocumentNumbers(shop);
 
   const clearedDraft = { ...numberSeries.draft };
@@ -394,11 +383,12 @@ export async function resetDraftOrderNumbersSync(shop: string): Promise<{
   });
 
   await clearDraftOrderNumbersSynced(shop);
+  const lastAllocatedSequence = await getLastDraftAllocatedSequence(shop);
 
   return {
     ok: true,
     reverted,
-    lastAllocatedSequence: null,
+    lastAllocatedSequence,
     draftOrderSync: await getDraftOrderNumbersSyncStatus(shop),
     numberSeries: savedSeries,
   };

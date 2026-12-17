@@ -131,7 +131,6 @@ import {
   markInvoiceListNeedsFreshLoad,
 } from "../invoice-list-fresh.client";
 import { loadSelectedTemplateForShop, loadSmtpSettingsForShop } from "../shop-settings.server";
-import { maintenanceActionResult } from "../financial-maintenance.server";
 import { isSmtpReadyForSend, SMTP_REQUIRED_NOTICE } from "../smtp-settings";
 import {
   INVOICED_VIEW_INDEX,
@@ -523,21 +522,6 @@ export function shouldRevalidate({
 }
 
 export const action = async ({ request }: ActionFunctionArgs) => {
-  try {
-    return await salesOrderIndexAction(request);
-  } catch (error) {
-    const maintenance = maintenanceActionResult(error);
-    if (maintenance) {
-      return Response.json(
-        { ok: false, error: maintenance.error },
-        { status: maintenance.status },
-      );
-    }
-    throw error;
-  }
-};
-
-async function salesOrderIndexAction(request: Request) {
   const { session, admin } = await requireAdminAuth(request);
   const formData = await request.formData();
   const intent = String(formData.get("intent") || "");

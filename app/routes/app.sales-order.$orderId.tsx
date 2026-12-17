@@ -863,28 +863,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   };
 }
 
-export async function action({ request, params }: ActionFunctionArgs) {
-  try {
-    return await salesOrderDetailAction(request, params);
-  } catch (error) {
-    const { maintenanceActionResult } = await import(
-      "../financial-maintenance.server"
-    );
-    const maintenance = maintenanceActionResult(error);
-    if (maintenance) {
-      return Response.json(
-        { ok: false, error: maintenance.error },
-        { status: maintenance.status },
-      );
-    }
-    throw error;
-  }
-}
-
-async function salesOrderDetailAction(
-  request: Request,
-  params: ActionFunctionArgs["params"],
-) {
+export async function action({
+  request,
+  params,
+}: ActionFunctionArgs) {
   const { session, admin } = await requireAdminAuth(request);
   const orderId = params.orderId;
   if (!orderId) {

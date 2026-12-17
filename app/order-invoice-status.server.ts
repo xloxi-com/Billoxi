@@ -25,7 +25,6 @@ import {
   recordExistingDocumentNumber,
   reserveDocumentNumber,
 } from "./transaction-number.server";
-import { withFinancialWrite } from "./financial-maintenance.server";
 import {
   RetryableDatabaseError,
   isRetryableDatabaseError,
@@ -426,8 +425,7 @@ export async function ensureInvoiceDocumentNumbers(
   }
 
   if (missing.length > 0) {
-    await withFinancialWrite(shop, "invoice-number-ensure", async () => {
-      for (const orderGid of missing) {
+    for (const orderGid of missing) {
         const invoiceId = meta.get(orderGid)?.id;
         if (!invoiceId) continue;
         const assigned = await prisma.$transaction(async (tx) => {
@@ -463,8 +461,7 @@ export async function ensureInvoiceDocumentNumbers(
           return reserved.documentNumber;
         });
         if (assigned) numbers.set(orderGid, assigned);
-      }
-    });
+    }
   }
 
   return numbers;
@@ -472,12 +469,6 @@ export async function ensureInvoiceDocumentNumbers(
 
 /** Mark a Shopify order as invoiced and assign an INV- document number. */
 export async function markOrderInvoiced(shop: string, orderGid: string) {
-  return withFinancialWrite(shop, "invoice-create", () =>
-    markOrderInvoicedUnlocked(shop, orderGid),
-  );
-}
-
-async function markOrderInvoicedUnlocked(shop: string, orderGid: string) {
   const series = invoiceSeriesEntry(
     await loadNumberSeriesEntryForShop(shop, "invoice"),
   );
@@ -584,23 +575,6 @@ function isUniqueViolation(error: unknown) {
  * database transaction. Existing invoice numbers and snapshots are preserved.
  */
 export async function markOrderInvoicedWithSnapshot(
-  shop: string,
-  orderGid: string,
-  snapshot: {
-    shop: string;
-    orderGid: string;
-  },
-  options?: {
-    allowReplacement?: boolean;
-    correctionReason?: string;
-  },
-): Promise<string> {
-  return withFinancialWrite(shop, "invoice-create", () =>
-    markOrderInvoicedWithSnapshotUnlocked(shop, orderGid, snapshot, options),
-  );
-}
-
-async function markOrderInvoicedWithSnapshotUnlocked(
   shop: string,
   orderGid: string,
   snapshot: {
@@ -798,12 +772,6 @@ export async function clearAllOrderInvoiceStatuses() {
 
 /** Archive issued invoices. Drafts are deleted separately. Numbers are never reused. */
 export async function unmarkOrdersInvoiced(shop: string, orderGids: string[]) {
-  return withFinancialWrite(shop, "invoice-archive", () =>
-    unmarkOrdersInvoicedUnlocked(shop, orderGids),
-  );
-}
-
-async function unmarkOrdersInvoicedUnlocked(shop: string, orderGids: string[]) {
   const gids = orderGids.map((gid) => gid.trim()).filter(Boolean);
   if (gids.length === 0) return 0;
   const results = await archiveInvoicesForOrders(shop, gids);
@@ -818,22 +786,14 @@ export async function unmarkOrdersInvoicedDetailed(
   shop: string,
   orderGids: string[],
 ) {
-  return withFinancialWrite(shop, "invoice-archive", () =>
-    archiveInvoicesForOrders(
-      shop,
-      orderGids.map((gid) => gid.trim()).filter(Boolean),
-    ),
+  return archiveInvoicesForOrders(
+    shop,
+    orderGids.map((gid) => gid.trim()).filter(Boolean),
   );
 }
 
 /** Soft-void invoices (keeps history and number). */
 export async function voidOrdersInvoice(shop: string, orderGids: string[]) {
-  return withFinancialWrite(shop, "invoice-void", () =>
-    voidOrdersInvoiceUnlocked(shop, orderGids),
-  );
-}
-
-async function voidOrdersInvoiceUnlocked(shop: string, orderGids: string[]) {
   const gids = orderGids.map((gid) => gid.trim()).filter(Boolean);
   if (gids.length === 0) return 0;
 
@@ -873,16 +833,6 @@ export type UpdateInvoiceDetailsInput = {
 
 /** Update invoice number, date, customer note, and terms for one order. */
 export async function updateInvoiceDocumentDetails(
-  shop: string,
-  orderGid: string,
-  input: UpdateInvoiceDetailsInput,
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  return withFinancialWrite(shop, "invoice-update", () =>
-    updateInvoiceDocumentDetailsUnlocked(shop, orderGid, input),
-  );
-}
-
-async function updateInvoiceDocumentDetailsUnlocked(
   shop: string,
   orderGid: string,
   input: UpdateInvoiceDetailsInput,

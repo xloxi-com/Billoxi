@@ -138,7 +138,6 @@ import {
   saveSmtpSettingsForShop,
   saveStoreDetailsForShop,
 } from "../shop-settings.server";
-import { maintenanceActionResult } from "../financial-maintenance.server";
 import { markSetupGuideStep, loadAdminLanguage, saveAdminLanguage } from "../setup-guide.server";
 import {
   ADMIN_UI_LANGUAGES,
@@ -190,6 +189,8 @@ function getNumberSeriesAlreadyUsedError(
     "invoice",
     "draft",
     "return",
+    "credit-note",
+    "packing-slip",
   ];
   for (const moduleId of modules) {
     const entry = current[moduleId];
@@ -575,21 +576,6 @@ export async function clientLoader({
 }
 
 export async function action({ request }: ActionFunctionArgs) {
-  try {
-    return await settingsAction(request);
-  } catch (error) {
-    const maintenance = maintenanceActionResult(error);
-    if (maintenance) {
-      return Response.json(
-        { saved: false, ok: false, error: maintenance.error },
-        { status: maintenance.status },
-      );
-    }
-    throw error;
-  }
-}
-
-async function settingsAction(request: Request) {
   const { session, admin, billing } = await requireAdminAuth(request);
   const formData = await request.formData();
   const intent = formData.get("intent");
@@ -913,6 +899,17 @@ async function settingsAction(request: Request) {
           { status: 400 },
         );
       }
+    }
+    const salesOrderFloorError = await validateSeriesSettingsAgainstFloor({
+      shop: session.shop,
+      documentType: "sales-order",
+      entry: numberSeries["sales-order"],
+    });
+    if (salesOrderFloorError) {
+      return Response.json(
+        { saved: false, error: salesOrderFloorError },
+        { status: 400 },
+      );
     }
     const invoiceFloorError = await validateSeriesSettingsAgainstFloor({
       shop: session.shop,
@@ -2731,6 +2728,7 @@ export default function SettingsPage() {
                               "text",
                               "text",
                               "text",
+                              "text",
                             ]}
                             headings={[
                               settingsT(language, "set.colModule"),
@@ -2738,6 +2736,7 @@ export default function SettingsPage() {
                               settingsT(language, "set.colStarting"),
                               "Last allocated",
                               "Next number",
+                              "Padding",
                               settingsT(language, "set.colPreview"),
                             ]}
                             rows={NUMBER_SERIES_MODULES.map((module) => {
@@ -2783,6 +2782,7 @@ export default function SettingsPage() {
                                       lastAllocatedByModule[module.id]!,
                                     ),
                                 previewForModule(module.id),
+                                String(entry.startingNumber.replace(/\D/g, "").length || 1),
                                 isEditingSeries ? (
                                   <TextField
                                     key={`preview-${module.id}`}

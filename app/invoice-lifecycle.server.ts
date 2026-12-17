@@ -1,6 +1,5 @@
 import prisma from "./db.server";
 import { markReservationLifecycle } from "./transaction-number.server";
-import { withFinancialWrite } from "./financial-maintenance.server";
 
 export type InvoiceLifecycleRow = {
   id: string;
@@ -244,15 +243,6 @@ export async function archiveInvoicesForOrders(
   shop: string,
   orderGids: string[],
 ): Promise<InvoiceActionResult[]> {
-  return withFinancialWrite(shop, "invoice-archive", () =>
-    archiveInvoicesForOrdersUnlocked(shop, orderGids),
-  );
-}
-
-async function archiveInvoicesForOrdersUnlocked(
-  shop: string,
-  orderGids: string[],
-): Promise<InvoiceActionResult[]> {
   const results: InvoiceActionResult[] = [];
   for (const orderGid of orderGids) {
     const rows = await loadInvoicesForOrder(shop, orderGid);
@@ -296,15 +286,6 @@ async function archiveInvoicesForOrdersUnlocked(
 }
 
 export async function restoreArchivedInvoices(
-  shop: string,
-  invoiceIds: string[],
-): Promise<InvoiceActionResult[]> {
-  return withFinancialWrite(shop, "invoice-restore", () =>
-    restoreArchivedInvoicesUnlocked(shop, invoiceIds),
-  );
-}
-
-async function restoreArchivedInvoicesUnlocked(
   shop: string,
   invoiceIds: string[],
 ): Promise<InvoiceActionResult[]> {

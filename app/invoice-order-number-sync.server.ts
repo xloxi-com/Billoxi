@@ -19,7 +19,6 @@ import type { AdminGraphql } from "./sales-order-number.server";
 import { invalidateSalesOrdersCache } from "./sales-orders.server";
 import { invoiceSnapshotStoreReady } from "./invoice-snapshot.server";
 import { persistInvoiceNumberHighWater } from "./invoice-number-high-water.server";
-import { withFinancialWrite } from "./financial-maintenance.server";
 
 const syncInFlight = new Map<string, Promise<void>>();
 const syncedShops = new Set<string>();
@@ -296,22 +295,6 @@ async function fetchAllPaidOrderGidsByCreatedAtOldestFirst(
  * On paid is off (empty invoice list is a valid merchant choice after deletes).
  */
 export async function syncInvoiceOrderNumbersForShop(
-  shop: string,
-  admin: AdminGraphql,
-): Promise<{
-  assigned: number;
-  skipped: number;
-  lastNumber: string | null;
-  lastAllocatedSequence: number | null;
-  invoiceOrderSync: InvoiceOrderSyncStatus;
-  numberSeries: Awaited<ReturnType<typeof loadNumberSeriesForShop>>;
-}> {
-  return withFinancialWrite(shop, "invoice-number-sync", () =>
-    syncInvoiceOrderNumbersForShopUnlocked(shop, admin),
-  );
-}
-
-async function syncInvoiceOrderNumbersForShopUnlocked(
   shop: string,
   admin: AdminGraphql,
 ): Promise<{

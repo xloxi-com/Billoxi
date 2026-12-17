@@ -12,7 +12,6 @@ import {
   recordExistingDocumentNumber,
   reserveDocumentNumber,
 } from "./transaction-number.server";
-import { withFinancialWrite } from "./financial-maintenance.server";
 
 type OrderGidRow = { orderGid: string };
 
@@ -327,8 +326,7 @@ export async function ensurePackingSlipDocumentNumbers(
     }
   }
   if (missing.length > 0) {
-    await withFinancialWrite(shop, "packing-slip-number-ensure", async () => {
-      for (const orderGid of missing) {
+    for (const orderGid of missing) {
         const assigned = await prisma.$transaction(async (tx) => {
           const current = await tx.$queryRaw<
             Array<{ id: string; documentNumber: string | null }>
@@ -363,8 +361,7 @@ export async function ensurePackingSlipDocumentNumbers(
           return reserved.documentNumber;
         });
         if (assigned) numbers.set(orderGid, assigned);
-      }
-    });
+    }
   }
 
   return numbers;
@@ -372,12 +369,6 @@ export async function ensurePackingSlipDocumentNumbers(
 
 /** Mark a Shopify order as packing-slip converted and assign PS- number. */
 export async function markOrderPackingSlip(shop: string, orderGid: string) {
-  return withFinancialWrite(shop, "packing-slip-create", () =>
-    markOrderPackingSlipUnlocked(shop, orderGid),
-  );
-}
-
-async function markOrderPackingSlipUnlocked(shop: string, orderGid: string) {
   const series = await loadNumberSeriesEntryForShop(shop, "packing-slip");
 
   const existing = await prisma.$queryRaw<
@@ -512,15 +503,6 @@ async function markOrderPackingSlipUnlocked(shop: string, orderGid: string) {
 
 /** Remove packing-slip marks for the given orders. */
 export async function unmarkOrdersPackingSlip(
-  shop: string,
-  orderGids: string[],
-): Promise<number> {
-  return withFinancialWrite(shop, "packing-slip-delete", () =>
-    unmarkOrdersPackingSlipUnlocked(shop, orderGids),
-  );
-}
-
-async function unmarkOrdersPackingSlipUnlocked(
   shop: string,
   orderGids: string[],
 ): Promise<number> {

@@ -71,7 +71,14 @@ describe("invoice lifecycle and continuous numbering fixtures", () => {
     const settings = readFileSync("app/routes/app.settings.tsx", "utf8");
     assert.match(settings, /Last allocated/);
     assert.match(settings, /Next number/);
+    assert.match(settings, /Padding/);
     assert.match(settings, /validateSeriesSettingsAgainstFloor/);
+    const draftReset = readFileSync("app/draft-order-number-sync.server.ts", "utf8");
+    const returnReset = readFileSync("app/return-order-number-sync.server.ts", "utf8");
+    const salesReset = readFileSync("app/sales-order-number-sync.server.ts", "utf8");
+    assert.match(draftReset, /persistRecoveredDocumentFloor/);
+    assert.match(returnReset, /persistRecoveredDocumentFloor/);
+    assert.match(salesReset, /persistRecoveredDocumentFloor/);
   });
 
   it("delete archives issued invoices instead of always failing", () => {

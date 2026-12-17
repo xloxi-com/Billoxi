@@ -1,5 +1,4 @@
 import prisma from "./db.server";
-import { withFinancialWrite } from "./financial-maintenance.server";
 import {
   normalizeNumberSeries,
   normalizeNumberSeriesEntry,
@@ -291,15 +290,6 @@ export async function saveCreditNoteSettingsForShop(
   shop: string,
   creditNoteSettings: CreditNoteSettings,
 ): Promise<CreditNoteSettings> {
-  return withFinancialWrite(shop, "credit-note-settings", () =>
-    saveCreditNoteSettingsForShopUnlocked(shop, creditNoteSettings),
-  );
-}
-
-async function saveCreditNoteSettingsForShopUnlocked(
-  shop: string,
-  creditNoteSettings: CreditNoteSettings,
-): Promise<CreditNoteSettings> {
   const normalized = normalizeCreditNoteSettings(creditNoteSettings);
   const existing = await prisma.$queryRaw<Array<{ id: string }>>`
     SELECT id FROM "ShopSettings" WHERE shop = ${shop} LIMIT 1
@@ -371,15 +361,6 @@ export async function loadInvoiceSettingsForShop(
 }
 
 export async function saveInvoiceSettingsForShop(
-  shop: string,
-  invoiceSettings: InvoiceSettings,
-): Promise<InvoiceSettings> {
-  return withFinancialWrite(shop, "invoice-settings", () =>
-    saveInvoiceSettingsForShopUnlocked(shop, invoiceSettings),
-  );
-}
-
-async function saveInvoiceSettingsForShopUnlocked(
   shop: string,
   invoiceSettings: InvoiceSettings,
 ): Promise<InvoiceSettings> {
@@ -1055,15 +1036,6 @@ export async function raiseNumberSeriesNextSequence(
 }
 
 export async function saveNumberSeriesForShop(
-  shop: string,
-  numberSeries: NumberSeriesMap,
-): Promise<NumberSeriesMap> {
-  return withFinancialWrite(shop, "number-series-settings", () =>
-    saveNumberSeriesForShopUnlocked(shop, numberSeries),
-  );
-}
-
-async function saveNumberSeriesForShopUnlocked(
   shop: string,
   numberSeries: NumberSeriesMap,
 ): Promise<NumberSeriesMap> {
