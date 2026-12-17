@@ -797,7 +797,7 @@ export async function clearAllOrderInvoiceStatuses() {
   throw new Error(ISSUED_INVOICE_DELETE_BLOCKED);
 }
 
-/** Permanently delete eligible invoices. Drafts are deleted separately. Numbers are never reused. */
+/** Permanently delete eligible invoices. Drafts are deleted separately. Tail reuse is eligibility-gated. */
 export async function unmarkOrdersInvoiced(
   shop: string,
   orderGids: string[],

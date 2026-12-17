@@ -616,6 +616,8 @@ export type SalesOrderDocumentData = {
   refundedAmount: string;
   /** Shopify financial status, e.g. PAID, REFUNDED. */
   financialStatus?: string | null;
+  /** Shopify Order.test. Used only as server-side test-invoice evidence. */
+  shopifyTestOrder?: boolean | null;
   currencyCode: string;
   /** Grouped tax rows for the optional tax summary table. */
   taxSummary: Array<{

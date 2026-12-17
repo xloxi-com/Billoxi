@@ -46,6 +46,155 @@ export const CREDIT_NOTE_BLOCKS_INVOICE_DELETE =
 export const TEST_INVOICE_CONFIRMATION_REQUIRED =
   "Issued invoices are retained. Confirm this is a test invoice before permanent deletion, or void or credit it first.";
 
+export const TEST_INVOICE_NOT_VERIFIED =
+  "Test invoice eligibility could not be verified on the server. The invoice was not deleted.";
+
+type InvoiceEligibilityEvidence = {
+  snapshot: Record<string, unknown> | null;
+  reservationStatus: string | null;
+};
+
+function moneyAmountPositive(value: unknown): boolean {
+  const amount = Number(value);
+  return Number.isFinite(amount) && amount > 0.009;
+}
+
+function snapshotHasProtectedFinancialHistory(
+  snapshot: Record<string, unknown> | null,
+): boolean {
+  if (!snapshot) return false;
+  if (moneyAmountPositive(snapshot.issuePaidAmount)) return true;
+  if (moneyAmountPositive(snapshot.issueRefundedAmount)) return true;
+  const status = String(snapshot.issueFinancialStatus || "")
+    .trim()
+    .toUpperCase();
+  return (
+    status === "PAID" ||
+    status === "PARTIALLY_PAID" ||
+    status === "REFUNDED" ||
+    status === "PARTIALLY_REFUNDED"
+  );
+}
+
+function isUnissuedLifecycleStatus(status: string | null | undefined): boolean {
+  const value = String(status || "")
+    .trim()
+    .toLowerCase();
+  return value === "reserved" || value === "draft" || value === "unissued";
+}
+
+function isVerifiedUnissuedInvoice(
+  invoice: InvoiceLifecycleRow,
+  evidence: InvoiceEligibilityEvidence,
+): boolean {
+  if (evidence.snapshot) return false;
+  if (invoice.voidedAt) return false;
+  if (!isUnissuedLifecycleStatus(invoice.lifecycleStatus)) return false;
+  if (
+    evidence.reservationStatus &&
+    !isUnissuedLifecycleStatus(evidence.reservationStatus)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function loadInvoiceEligibilityEvidence(
+  shop: string,
+  invoice: Pick<InvoiceLifecycleRow, "id" | "documentNumber">,
+): Promise<InvoiceEligibilityEvidence> {
+  const snapshotRows = await prisma.$queryRaw<
+    Array<{ financialSnapshot: unknown }>
+  >`
+    SELECT "financialSnapshot"
+    FROM "OrderInvoiceStatus"
+    WHERE shop = ${shop}
+      AND id = ${invoice.id}
+    LIMIT 1
+  `;
+  const rawSnapshot = snapshotRows[0]?.financialSnapshot;
+  const snapshot =
+    rawSnapshot && typeof rawSnapshot === "object"
+      ? (rawSnapshot as Record<string, unknown>)
+      : null;
+  const reservationRows = await prisma.$queryRaw<
+    Array<{ lifecycleStatus: string | null }>
+  >`
+    SELECT "lifecycleStatus"
+    FROM "DocumentNumberReservation"
+    WHERE shop = ${shop}
+      AND "documentType" = 'invoice'
+      AND (
+        "documentId" = ${invoice.id}
+        OR "documentNumber" = ${invoice.documentNumber || ""}
+      )
+    ORDER BY "allocatedAt" DESC
+    LIMIT 1
+  `;
+  return {
+    snapshot,
+    reservationStatus: reservationRows[0]?.lifecycleStatus ?? null,
+  };
+}
+
+export async function verifyServerSideTestInvoice(
+  shop: string,
+  invoice: InvoiceLifecycleRow,
+): Promise<boolean> {
+  const evidence = await loadInvoiceEligibilityEvidence(shop, invoice);
+  if (isVerifiedUnissuedInvoice(invoice, evidence)) return false;
+  return evidence.snapshot?.shopifyTestOrder === true;
+}
+
+export async function evaluateInvoiceNumberReuse(
+  shop: string,
+  invoice: InvoiceLifecycleRow,
+  options?: { confirmTestInvoice?: boolean; bulk?: boolean },
+): Promise<{ eligible: boolean; reason: string }> {
+  if (options?.bulk === true) {
+    return { eligible: false, reason: "Bulk deletion never reclaims invoice numbers." };
+  }
+  if (await invoiceHasAnyCreditNote(shop, invoice.id)) {
+    return {
+      eligible: false,
+      reason: "Credit notes permanently protect the invoice number.",
+    };
+  }
+  const evidence = await loadInvoiceEligibilityEvidence(shop, invoice);
+  if (isVerifiedUnissuedInvoice(invoice, evidence)) {
+    return {
+      eligible: true,
+      reason: "Verified unissued invoice tail may be reused.",
+    };
+  }
+  if (evidence.snapshot?.shopifyTestOrder !== true) {
+    return {
+      eligible: false,
+      reason:
+        "Invoice number reuse requires a server-verified test or unissued document.",
+    };
+  }
+  const voided =
+    Boolean(invoice.voidedAt) || (invoice.lifecycleStatus || "") === "voided";
+  if (!voided && options?.confirmTestInvoice !== true) {
+    return {
+      eligible: false,
+      reason: "Verified test invoices require explicit confirmation before reuse.",
+    };
+  }
+  if (snapshotHasProtectedFinancialHistory(evidence.snapshot)) {
+    return {
+      eligible: false,
+      reason:
+        "Protected payment or refund history prevents invoice number reuse.",
+    };
+  }
+  return {
+    eligible: true,
+    reason: "Verified test invoice tail may be reused.",
+  };
+}
+
 function isMissingLifecycleColumnError(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
   return /column .*(archivedAt|lifecycleStatus|replacesInvoiceId).* does not exist/i.test(
@@ -285,11 +434,21 @@ export async function evaluateInvoiceDeletion(
   if (voided) {
     return { allowed: true, reason: "Voided invoice is eligible for permanent deletion." };
   }
-  if (options?.confirmTestInvoice === true) {
+  const evidence = await loadInvoiceEligibilityEvidence(shop, invoice);
+  if (isVerifiedUnissuedInvoice(invoice, evidence)) {
     return {
       allowed: true,
-      reason: "Explicitly verified test invoice is eligible for permanent deletion.",
+      reason: "Verified unissued invoice is eligible for permanent deletion.",
     };
+  }
+  if (options?.confirmTestInvoice === true) {
+    if (await verifyServerSideTestInvoice(shop, invoice)) {
+      return {
+        allowed: true,
+        reason: "Server-verified test invoice is eligible for permanent deletion.",
+      };
+    }
+    return { allowed: false, reason: TEST_INVOICE_NOT_VERIFIED };
   }
   if (isActiveBillingInvoice(invoice) || (invoice.lifecycleStatus || "issued") === "credited") {
     return { allowed: false, reason: ISSUED_INVOICE_DELETE_BLOCKED };
@@ -320,7 +479,7 @@ export async function orderHasDeletedInvoiceHistory(
 async function deleteInvoiceRecord(
   shop: string,
   invoice: InvoiceLifecycleRow,
-  options?: { bulk?: boolean },
+  options?: { bulk?: boolean; confirmTestInvoice?: boolean },
 ): Promise<void> {
   await withBoundedDatabaseRetry(() =>
     prisma.$transaction(async (tx) => {
@@ -355,9 +514,11 @@ async function deleteInvoiceRecord(
           id: string;
           documentNumber: string | null;
           sequence: number | null;
+          voidedAt: Date | null;
+          lifecycleStatus: string | null;
         }>
       >`
-        SELECT id, "documentNumber", sequence
+        SELECT id, "documentNumber", sequence, "voidedAt", "lifecycleStatus"
         FROM "OrderInvoiceStatus"
         WHERE shop = ${shop}
           AND id = ${invoice.id}
@@ -365,6 +526,20 @@ async function deleteInvoiceRecord(
         FOR UPDATE
       `;
       if (!current[0]) return;
+      const reuse = await evaluateInvoiceNumberReuse(
+        shop,
+        {
+          ...invoice,
+          documentNumber: current[0].documentNumber,
+          sequence: current[0].sequence,
+          voidedAt: current[0].voidedAt,
+          lifecycleStatus: current[0].lifecycleStatus,
+        },
+        {
+          bulk: options?.bulk === true,
+          confirmTestInvoice: options?.confirmTestInvoice === true,
+        },
+      );
 
       const credits = await tx.$queryRaw<Array<{ id: string }>>`
         SELECT id
@@ -413,6 +588,7 @@ async function deleteInvoiceRecord(
           documentNumber: current[0].documentNumber,
           sequence: current[0].sequence,
           bulk: options?.bulk === true,
+          eligibleForReuse: reuse.eligible,
         });
       }
     }),
@@ -452,7 +628,10 @@ export async function deleteInvoicesByIds(
       continue;
     }
     try {
-      await deleteInvoiceRecord(shop, invoice, { bulk });
+      await deleteInvoiceRecord(shop, invoice, {
+        bulk,
+        confirmTestInvoice: options?.confirmTestInvoice === true,
+      });
       results.push({
         orderGid: invoice.orderGid,
         invoiceId: invoice.id,

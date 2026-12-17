@@ -175,7 +175,7 @@ describe("isolated postgres invoice deletion lifecycle", { skip: !isolated }, ()
       FROM "DocumentNumberReservation"
       WHERE shop = ${shop} AND "documentNumber" = 'INV-000004'
     `;
-    assert.equal(reservation[0]?.lifecycleStatus, "released");
+    assert.equal(reservation[0]?.lifecycleStatus, "deleted");
     assert.equal(reservation[0]?.sequence, 4);
     const highWater = await prisma.$queryRaw<Array<{ lastAllocatedSequence: number }>>`
       SELECT "lastAllocatedSequence" FROM "DocumentNumberHighWater"
@@ -187,7 +187,7 @@ describe("isolated postgres invoice deletion lifecycle", { skip: !isolated }, ()
       startingNumber: "000001",
       suffix: "",
     });
-    assert.equal(nextAfterOne.documentNumber, "INV-000004");
+    assert.equal(nextAfterOne.documentNumber, "INV-000005");
 
     await voidOrdersInvoice(shop, [orders[1]!, orders[2]!]);
     const bulk = await unmarkOrdersInvoicedDetailed(shop, [orders[1]!, orders[2]!]);
@@ -232,20 +232,22 @@ describe("isolated postgres invoice deletion lifecycle", { skip: !isolated }, ()
     await prisma.$executeRaw`
       DELETE FROM "OrderCreditNoteStatus" WHERE shop = ${shop} AND "invoiceId" = ${creditedId}
     `;
-    const confirmedTestDelete = await deleteInvoicesByIds(shop, [creditedId], {
+    const spoofedTestDelete = await deleteInvoicesByIds(shop, [creditedId], {
       confirmTestInvoice: true,
     });
-    assert.equal(confirmedTestDelete[0]?.ok, true);
+    assert.equal(spoofedTestDelete[0]?.ok, false);
+    const genuineDelete = await deleteInvoicesByIds(shop, [creditedId]);
+    assert.equal(genuineDelete[0]?.ok, false);
     const remaining = await prisma.$queryRaw<Array<{ count: number }>>`
       SELECT COUNT(*)::int AS count FROM "OrderInvoiceStatus" WHERE shop = ${shop}
     `;
-    assert.equal(remaining[0]?.count, 0);
+    assert.equal(remaining[0]?.count, 1);
     const nextAfterAll = await peekNextDocumentNumber(shop, "invoice", {
       prefix: "INV-",
       startingNumber: "000001",
       suffix: "",
     });
-    assert.equal(nextAfterAll.documentNumber, "INV-000004");
+    assert.equal(nextAfterAll.documentNumber, "INV-000005");
 
     assert.equal(await orderHasDeletedInvoiceHistory(shop, orders[3]!), true);
     await assert.rejects(() =>
@@ -257,7 +259,7 @@ describe("isolated postgres invoice deletion lifecycle", { skip: !isolated }, ()
       snapshot(shop, orders[3]!, "680.50"),
       { allowReplacement: true, correctionReason: "Reconverted after delete" },
     );
-    assert.equal(reconverted, "INV-000004");
+    assert.equal(reconverted, "INV-000005");
     const reconvertedRow = await prisma.$queryRaw<
       Array<{ documentNumber: string; total: string | null }>
     >`
@@ -273,7 +275,7 @@ describe("isolated postgres invoice deletion lifecycle", { skip: !isolated }, ()
       orders[3]!,
       snapshot(shop, orders[3]!),
     );
-    assert.equal(duplicateWebhook, "INV-000004");
+    assert.equal(duplicateWebhook, "INV-000005");
 
     const raceOrder = "gid://shopify/Order/8099";
     const raceInvoice = await markOrderInvoicedWithSnapshot(

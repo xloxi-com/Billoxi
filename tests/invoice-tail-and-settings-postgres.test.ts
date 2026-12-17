@@ -126,31 +126,31 @@ describe("isolated postgres tail reuse and settings", { skip: !isolated }, () =>
 
     await voidOrdersInvoice(shop, [orders[5]!]);
     await unmarkOrdersInvoiced(shop, [orders[5]!]);
-    assert.equal((await peek()).documentNumber, "INV-000006");
+    assert.equal((await peek()).documentNumber, "INV-000007");
     const reconverted = await markOrderInvoicedWithSnapshot(
       shop,
       orders[5]!,
       snapshot(shop, orders[5]!),
       { allowReplacement: true, correctionReason: "Reconverted after tail delete" },
     );
-    assert.equal(reconverted, "INV-000006");
+    assert.equal(reconverted, "INV-000007");
     const following = await issue("gid://shopify/Order/907");
-    assert.equal(following, "INV-000007");
-    assert.equal((await peek()).documentNumber, "INV-000008");
+    assert.equal(following, "INV-000008");
+    assert.equal((await peek()).documentNumber, "INV-000009");
 
     await voidOrdersInvoice(shop, ["gid://shopify/Order/907"]);
-    assert.equal((await peek()).documentNumber, "INV-000008");
+    assert.equal((await peek()).documentNumber, "INV-000009");
 
     const lastId = (
       await prisma.$queryRaw<Array<{ id: string }>>`
         SELECT id FROM "OrderInvoiceStatus"
-        WHERE shop = ${shop} AND "documentNumber" = 'INV-000007'
+        WHERE shop = ${shop} AND "documentNumber" = 'INV-000008'
       `
     )[0]!.id;
     await voidOrdersInvoice(shop, ["gid://shopify/Order/907"]);
     await unmarkOrdersInvoiced(shop, ["gid://shopify/Order/907"]);
     assert.equal(await loadInvoiceById(shop, lastId), null);
-    assert.equal((await peek()).documentNumber, "INV-000007");
+    assert.equal((await peek()).documentNumber, "INV-000009");
 
     const currentSeries = await loadNumberSeriesForShop(shop);
     await saveNumberSeriesForShop(shop, {
@@ -266,17 +266,41 @@ describe("isolated postgres tail reuse and settings", { skip: !isolated }, () =>
         suffix: "",
       },
     });
-    // Restore continuation after the bulk/manual floor checks by issuing from current peek.
-    const tailSource = await peek();
+    // Genuine void+delete must not reopen the tail. Verified test tails may.
+    const protectedTail = await peek();
     await issue(concurrentTailOrder);
     await voidOrdersInvoice(shop, [concurrentTailOrder]);
     await unmarkOrdersInvoiced(shop, [concurrentTailOrder]);
+    assert.notEqual((await peek()).documentNumber, protectedTail.documentNumber);
+    const testTailOrder = "gid://shopify/Order/9304";
+    const testTailNumber = await markOrderInvoicedWithSnapshot(
+      shop,
+      testTailOrder,
+      {
+        ...snapshot(shop, testTailOrder),
+        shopifyTestOrder: true,
+        issuePaidAmount: "0.00",
+        issueRefundedAmount: "0.00",
+        issueFinancialStatus: "PENDING",
+      },
+    );
+    const { deleteInvoicesByIds } = await import("../app/invoice-lifecycle.server.ts");
+    const testTailId = (
+      await prisma.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "OrderInvoiceStatus"
+        WHERE shop = ${shop} AND "orderGid" = ${testTailOrder}
+      `
+    )[0]!.id;
+    const testDeleted = await deleteInvoicesByIds(shop, [testTailId], {
+      confirmTestInvoice: true,
+    });
+    assert.equal(testDeleted[0]?.ok, true);
     const claimed = await Promise.all([
       issue("gid://shopify/Order/9302"),
       issue("gid://shopify/Order/9303"),
     ]);
     assert.equal(new Set(claimed).size, 2);
-    assert.equal(claimed.includes(tailSource.documentNumber), true);
+    assert.equal(claimed.includes(testTailNumber), true);
 
     const failOrder = "gid://shopify/Order/9401";
     const failNumber = await issue(failOrder);

@@ -273,7 +273,7 @@ async function findReclaimableInvoiceTailSequence(
   }
 
   const seriesKey = seriesKeyFromEntry(entry);
-  const released = await readRows(
+  const latest = await readRows(
     () =>
       db.$queryRaw<
         Array<{
@@ -288,13 +288,13 @@ async function findReclaimableInvoiceTailSequence(
           AND "documentType" = 'invoice'
           AND "seriesKey" = ${seriesKey}
           AND sequence = ${historicalLast}
-          AND "lifecycleStatus" = 'released'
         ORDER BY "allocatedAt" DESC
         LIMIT 1
       `,
     [],
   );
-  if (!released[0]) return null;
+  if (!latest[0] || latest[0].lifecycleStatus !== "released") return null;
+  const released = latest;
 
   const claimed = await readRows(
     () =>
@@ -599,9 +599,11 @@ export async function releaseEligibleInvoiceTail(
     documentNumber: string | null;
     sequence: number | null;
     bulk: boolean;
+    eligibleForReuse: boolean;
   },
 ): Promise<boolean> {
   if (args.bulk) return false;
+  if (!args.eligibleForReuse) return false;
   if (!args.documentNumber || args.sequence == null) return false;
 
   const reservation = await tx.$queryRaw<

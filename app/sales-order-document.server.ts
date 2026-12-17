@@ -807,6 +807,7 @@ type OrderNode = {
   presentmentCurrencyCode?: string | null;
   taxesIncluded?: boolean | null;
   cancelledAt?: string | null;
+  test?: boolean | null;
   currentSubtotalLineItemsQuantity?: number | null;
   currentSubtotalPriceSet?: { shopMoney?: { amount: string; currencyCode: string } };
   currentTotalDiscountsSet?: { shopMoney?: { amount: string; currencyCode: string } };
@@ -1310,6 +1311,7 @@ export async function fetchSalesOrderDocument(
           presentmentCurrencyCode
           taxesIncluded
           cancelledAt
+          test
           currentSubtotalLineItemsQuantity
           note
           email
@@ -1837,6 +1839,7 @@ export async function fetchSalesOrderDocument(
       moneyAmount(order.totalRefundedSet?.shopMoney),
     ),
     financialStatus: order.displayFinancialStatus ?? null,
+    shopifyTestOrder: order.test === true ? true : order.test === false ? false : null,
     currencyCode,
     taxSummary: reconcileTaxSummaryToOrderTotal(
       orderTaxSummary.length > 0

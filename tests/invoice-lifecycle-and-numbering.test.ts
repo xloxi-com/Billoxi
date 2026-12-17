@@ -47,7 +47,10 @@ describe("invoice lifecycle and continuous numbering fixtures", () => {
     const engine = readFileSync("app/transaction-number.server.ts", "utf8");
     assert.match(lifecycle, /"lifecycleStatus" = 'deleted'/);
     assert.match(lifecycle, /releaseEligibleInvoiceTail/);
+    assert.match(lifecycle, /evaluateInvoiceNumberReuse/);
+    assert.match(lifecycle, /eligibleForReuse/);
     assert.match(engine, /lifecycleStatus" = 'released'/);
+    assert.match(engine, /eligibleForReuse/);
     assert.doesNotMatch(lifecycle, /DELETE FROM "DocumentNumberReservation"/);
   });
 

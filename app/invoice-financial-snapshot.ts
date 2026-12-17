@@ -35,6 +35,11 @@ export type InvoiceFinancialSnapshot = {
   issueBalanceDue: string;
   issueRefundedAmount: string;
   issueFinancialStatus: string | null;
+  /**
+   * Shopify Order.test captured at issuance.
+   * true = verified test order, false = genuine order, null/absent = unknown.
+   */
+  shopifyTestOrder?: boolean | null;
 };
 
 export class InvoiceIssuanceError extends Error {
@@ -114,6 +119,12 @@ export function captureInvoiceFinancialSnapshot(args: {
     issueBalanceDue: args.document.balanceDue,
     issueRefundedAmount: args.document.refundedAmount,
     issueFinancialStatus: args.document.financialStatus ?? null,
+    shopifyTestOrder:
+      args.document.shopifyTestOrder === true
+        ? true
+        : args.document.shopifyTestOrder === false
+          ? false
+          : null,
   };
 }
 
